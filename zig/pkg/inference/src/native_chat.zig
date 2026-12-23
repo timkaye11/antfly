@@ -709,6 +709,18 @@ fn streamLocalTurn(io: std.Io, ansi: bool, history: *ChatHistory, printer: *Stre
         printDim(ansi, "(the model produced {d} private thought-channel tokens and no public reply)", .{result.tokens_used});
     }
     print("\n", .{});
+    // `ANTFLY_QWEN4_OPS_DUMP_IDS=1`: print the exact greedy token ids this
+    // turn produced, so `qwen4-ops`'s ids can be diffed against the
+    // hand-built session's instead of comparing decoded text (which hides a
+    // divergence that still decodes to the same bytes, or masks one that
+    // doesn't).
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_DUMP_IDS")) {
+        if (result.token_ids) |ids| {
+            print("[ids]", .{});
+            for (ids) |id| print(" {d}", .{id});
+            print("\n", .{});
+        }
+    }
 
     const interrupted = chat_interrupt.load(.acquire);
     const ttft_ms: ?u64 = if (printer.first_token_at) |at| durationMillis(turn_started_at, at) else null;
@@ -829,7 +841,10 @@ fn printTurnFooter(
     total_ms: u64,
     interrupted: bool,
 ) void {
-    const decode_ms = if (result.timing_ms) |timing| timing.decode else total_ms;
+    // Resident sessions (Qwen4, Inkling 2) report no stage timing. Without
+    // it the decode span is the turn after the first token, not the whole
+    // turn, which would count prefill as decode time.
+    const decode_ms = if (result.timing_ms) |timing| timing.decode else if (ttft_ms) |ttft| total_ms -| ttft else total_ms;
     const reason = if (interrupted) "interrupted" else result.finish_reason;
     if (ttft_ms) |ttft| {
         printDim(ansi, "({d} tok \u{b7} {d:.1} tok/s \u{b7} ttft {d}ms \u{b7} {d} prompt / {d} cached \u{b7} {s})\n", .{

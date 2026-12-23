@@ -264,6 +264,24 @@ fn shouldDeferStreamContentForReasoning(
         config.grammar == null;
 }
 
+/// Deferring content only reorders it relative to reasoning that is itself
+/// streamed incrementally via the pipeline's reasoning_callback. A pipeline
+/// without that field never streams reasoning token by token in the first
+/// place: whatever reasoning_text it produces is always emitted as one block
+/// (see the non-deferred branch in handleStream), so there is no interleaving
+/// to protect and deferring would only serialize every public-channel delta
+/// behind the entire generation. Public/private channel safety itself is
+/// enforced upstream, in the per-token projection generateStreaming already
+/// applies (NativeGenerationPipeline's Gemma4Projection / final-channel
+/// gating); this function never weakens that.
+fn shouldDeferStreamContent(
+    pipeline: anytype,
+    config: generation.GenerationConfig,
+) bool {
+    const streams_reasoning = comptime @hasField(@TypeOf(pipeline.*), "reasoning_callback");
+    return streams_reasoning and shouldDeferStreamContentForReasoning(pipeline, config);
+}
+
 test "DiffusionGemma direct and batch dispatch recognize the resident model" {
     inline for (.{ backends_mod.BackendType.cuda, backends_mod.BackendType.metal }) |kind| {
         if (comptime (kind == .cuda and build_options.enable_cuda) or (kind == .metal and build_options.enable_metal)) {
@@ -290,6 +308,49 @@ test "channel streaming defers content only when reasoning can precede it" {
     try std.testing.expect(!shouldDeferStreamContentForReasoning(&pipeline, .{ .grammar = "json" }));
     const ordinary = Probe{ .gpt_config = .{ .family = .llama } };
     try std.testing.expect(!shouldDeferStreamContentForReasoning(&ordinary, .{}));
+}
+
+test "Gemma4 content streams token by token with no reasoning_callback wired" {
+    // NativeGenerationPipeline (the pipeline Gemma4 generation actually runs
+    // on) has no reasoning_callback field, so it never streams reasoning
+    // incrementally; its reasoning_text (if any) is always emitted as one
+    // block in the non-deferred branch of handleStream. Before the fix,
+    // shouldDeferStreamContentForReasoning alone decided defer_content, so
+    // every ordinary Gemma4 request (enable_thinking left unset, i.e. not
+    // explicitly false) deferred ALL public content until generation
+    // finished — collapsing streaming into a single end-of-generation chunk,
+    // exactly the reported "one chunk, TTFT == total time" symptom.
+    const NoReasoningPipeline = struct { gpt_config: gpt_model_mod.Config };
+    const pipeline = NoReasoningPipeline{ .gpt_config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+    } };
+
+    // The underlying signal (reasoning may precede content) is still true...
+    try std.testing.expect(shouldDeferStreamContentForReasoning(&pipeline, .{}));
+    // ...but without a reasoning_callback there is nothing to reorder against,
+    // so the pipeline must not defer content.
+    try std.testing.expect(!shouldDeferStreamContent(&pipeline, .{}));
+    try std.testing.expect(!shouldDeferStreamContent(&pipeline, .{ .enable_thinking = false }));
+    try std.testing.expect(!shouldDeferStreamContent(&pipeline, .{ .enable_thinking = true }));
+
+    // A pipeline that does wire reasoning_callback (e.g. inkling2/qwen4-style)
+    // keeps the original deferred-ordering behavior when it also uses
+    // Gemma4-style channels.
+    const ReasoningPipeline = struct {
+        gpt_config: gpt_model_mod.Config,
+        reasoning_callback: ?*const fn (*anyopaque, []const u8) bool = null,
+    };
+    const reasoning_pipeline = ReasoningPipeline{ .gpt_config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+    } };
+    try std.testing.expect(shouldDeferStreamContent(&reasoning_pipeline, .{}));
+    try std.testing.expect(!shouldDeferStreamContent(&reasoning_pipeline, .{ .enable_thinking = false }));
+
+    // A non-channel model never defers regardless of reasoning_callback.
+    const ordinary_no_reasoning = NoReasoningPipeline{ .gpt_config = .{ .family = .llama } };
+    try std.testing.expect(!shouldDeferStreamContent(&ordinary_no_reasoning, .{}));
 }
 
 fn serverA4bTelemetryEnabled() bool {
@@ -2190,7 +2251,7 @@ fn inferenceDownloadContext(context: *const InferenceDownloadRequestContext) !sc
 fn downloadContentForInferenceRequest(
     alloc: std.mem.Allocator,
     request_context: ?InferenceDownloadRequestContext,
-    url: []const u8,
+    source: RequestMediaSource,
     security: *const scraping.ContentSecurityConfig,
     s3_credentials: ?*const scraping.S3CredentialsConfig,
 ) !scraping.DownloadedContent {
@@ -2198,10 +2259,13 @@ fn downloadContentForInferenceRequest(
         try inferenceDownloadContext(context)
     else
         null;
-    const downloaded = (if (download_context) |context|
-        scraping.downloadContentAllocWithContext(alloc, context, url, security, s3_credentials)
-    else
-        scraping.downloadContentAlloc(alloc, url, security, s3_credentials)) catch |err| {
+    const downloaded = (switch (source) {
+        .validated => |validated| scraping.downloadValidatedDataUriAlloc(alloc, download_context, validated, security),
+        .url => |url| if (download_context) |context|
+            scraping.downloadContentAllocWithContext(alloc, context, url, security, s3_credentials)
+        else
+            scraping.downloadContentAlloc(alloc, url, security, s3_credentials),
+    }) catch |err| {
         if (request_context) |context| context.control.check() catch |control_err| return control_err;
         return err;
     };
@@ -2611,11 +2675,12 @@ fn serverGenerateTimingEnabled() bool {
 fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
     if (!serverGenerateTimingEnabled()) return;
     const timing = transcript.timing;
-    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={}", .{
+    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} setup_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={}", .{
         model,
         transcript.duration_ms,
         timing.mel_ns / std.time.ns_per_ms,
         timing.encoder_ns / std.time.ns_per_ms,
+        timing.setup_ns / std.time.ns_per_ms,
         timing.prefill_ns / std.time.ns_per_ms,
         timing.decode_ns / std.time.ns_per_ms,
         timing.decode_steps,
@@ -4793,6 +4858,8 @@ pub const Node = struct {
     native_checkpoint_active: std.atomic.Value(bool) = .init(false),
     config: NodeConfig,
     document_artifacts: @import("../documents/artifacts.zig").Store = .{},
+    /// Listing metadata of managed models, per publication generation.
+    listing_manifests: @import("../models/listing_manifest_cache.zig").Cache = .{},
     provider_credentials: ?*ProviderCredentials = null,
     provider_credentials_mutex: std.atomic.Mutex = .unlocked,
     fixed_chunk_runtime: lib_chunker.fixed_text.Runtime = .{},
@@ -5123,6 +5190,7 @@ pub const Node = struct {
 
     pub fn deinit(self: *Node) void {
         self.document_artifacts.deinit(self.allocator);
+        self.listing_manifests.deinit(self.allocator);
         if (self.provider_credentials) |credentials| {
             credentials.manager.deinit();
             if (credentials.owned_io) |*owned| owned.deinit();
@@ -5491,6 +5559,29 @@ pub const Node = struct {
         const publication = try self.model_manager.publicationForRequest(path, control);
         const io = control.io orelse self.model_manager.session_manager.io orelse std.Options.debug_io;
         return manifest_mod.loadBoundFromDir(allocator, io, path, publication, listing);
+    }
+
+    /// The listing manifest bound to the request's publication. A managed
+    /// generation's parse is reused across the several binding checks of one
+    /// request and across warm requests; the publication is still resolved
+    /// and compared on every call.
+    fn loadBoundListingManifest(self: *Node, allocator: std.mem.Allocator, path: []const u8, control: InferenceExecutionControl) !manifest_mod.ModelManifest {
+        const publication = try self.model_manager.publicationForRequest(path, control);
+        const io = control.io orelse self.model_manager.session_manager.io orelse std.Options.debug_io;
+        if (listingManifestCacheDisabled()) return manifest_mod.loadBoundFromDir(allocator, io, path, publication, true);
+        return self.listing_manifests.loadBound(self.allocator, allocator, io, path, publication);
+    }
+
+    /// Bisecting switch: read listing metadata from the directory every time.
+    fn listingManifestCacheDisabled() bool {
+        return platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_LISTING_MANIFEST_CACHE");
+    }
+
+    /// `manifest_mod.loadListingFromDir` for a request path that has only the
+    /// model directory, with the same reuse for a managed generation.
+    fn loadListingManifest(self: *Node, allocator: std.mem.Allocator, path: []const u8) !manifest_mod.ModelManifest {
+        if (listingManifestCacheDisabled()) return manifest_mod.loadListingFromDir(allocator, path);
+        return self.listing_manifests.load(self.allocator, allocator, self.model_manager.session_manager.io orelse std.Options.debug_io, path);
     }
 
     fn readAdmissionManifest(self: *Node, allocator: std.mem.Allocator, selected: ResolvedModel, supplied: InferenceExecutionControl) !manifest_mod.ModelManifest {
@@ -7023,7 +7114,7 @@ pub const Node = struct {
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
         const use_metal_whole_model = build_options.enable_metal and
             model.session.backend() == .metal and
-            graph_mod.metal_executor.supportsSession(model.session) and
+            graph_mod.metal_executor.liveExecutorServes(model.session) and
             !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config) and
             !prompt_cache_requested and
             !generateMessagesHaveMedia(messages);
@@ -9546,7 +9637,7 @@ pub const Node = struct {
             "ANTFLY_LIGHTONOCR3_BATCH_WINDOW",
             "ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US",
             "ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES",
+            "ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY",
             "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE",
             "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS",
             "ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_SLOT_REUSE",
@@ -12022,7 +12113,7 @@ pub const Node = struct {
             const definition = try self.documentDefinition(allocator, model_name, .read);
             defer if (definition) |bytes| allocator.free(bytes);
             if (definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
-                const result = try self.documentOperationJson(allocator, model_name, execution_control, .read, .{ .images = request });
+                const result = try self.documentOperationJson(allocator, model_name, null, execution_control, .read, .{ .images = request });
                 defer allocator.free(result);
                 if (request.max_response_bytes) |limit| if (result.len > limit) return error.ResponseTooLarge;
                 const batch = try readers_api.documentBatchResult(allocator, result);
@@ -16084,6 +16175,35 @@ pub const Node = struct {
         return coordinator.acquire(admission);
     }
 
+    /// Concurrent requests of a planned-step model: up to this many share a
+    /// decode step.
+    const planned_batch_max_requests = 4;
+
+    fn acquirePlannedBatchGenerateLease(
+        self: *const Node,
+        coordinator: *runtime.scheduler.native_generate.NativeGenerateCoordinator,
+        admission: runtime.scheduler.native_generate.Admission,
+        decode_only: bool,
+    ) !runtime.scheduler.native_generate.Lease {
+        var policy = self.config.generation_batching.schedulerPolicy();
+        policy.allow_mixed_sequence_lengths = true;
+        // A CUDA step that borrows several requests' admissions takes decode
+        // rows only (`decoder_step_executor.zig`'s shared cohort), so a
+        // prefill chunk runs as its own step there instead of joining one.
+        policy.decode_only_batching = decode_only;
+        policy.max_step_items = planned_batch_max_requests;
+        policy.max_active_requests_for_batching = planned_batch_max_requests;
+        policy.max_decode_wait_us = @max(self.config.generation_batching.max_decode_wait_us, 200);
+        policy.max_step_prefill_items = 1;
+        policy.decode_coalesce_rows = policy.max_step_items;
+        policy.decode_coalesce_ready_only = true;
+        policy.decode_coalesce_after_turn = true;
+        policy.event_waits = true;
+        policy.contention_wait_us = 100;
+        coordinator.setPolicy(policy);
+        return coordinator.acquire(admission);
+    }
+
     fn acquireCooperativeGenerateLease(
         self: *const Node,
         coordinator: *runtime.scheduler.native_generate.NativeGenerateCoordinator,
@@ -17162,6 +17282,8 @@ pub const Node = struct {
         const uses_attachment_envelope = requestUsesAttachmentEnvelope(ctx);
         var attachment_envelope: ?httpx.attachment_envelope.Envelope = null;
         defer if (attachment_envelope) |*envelope| envelope.deinit();
+        var lifted_string: ?LiftedJsonString = null;
+        defer if (lifted_string) |*lifted| lifted.deinit(ctx.allocator);
         var parsed = if (uses_attachment_envelope) blk: {
             attachment_envelope = parseRequestAttachmentEnvelope(ctx, .{
                 .max_metadata_bytes = ctx.max_request_body_size,
@@ -17177,9 +17299,25 @@ pub const Node = struct {
                     .@"error" = "INVALID_REQUEST",
                     .message = "attachment envelope metadata must be a valid chunk request",
                 });
-        } else (ctx.parseJson(api.ChunkRequest) catch |err|
-            return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = chunkRequestParseErrorMessage(err) })) orelse
-            return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
+        } else blk: {
+            // A base64 media payload is lifted out of the body before the
+            // JSON scanner sees it (`LiftedJsonString`).
+            // `ANTFLY_DISABLE_REQUEST_STRING_LIFT=1` parses the whole body.
+            const parse_started = requestStageStart();
+            defer requestStageEnd("chunk_parse", parse_started);
+            if (!platform.env.getenvBool("ANTFLY_DISABLE_REQUEST_STRING_LIFT")) lift: {
+                const raw = (ctx.body() catch break :lift) orelse break :lift;
+                var nonce: [8]u8 = undefined;
+                ctx.io.random(&nonce);
+                lifted_string = (LiftedJsonString.init(ctx.allocator, raw, std.mem.readInt(u64, &nonce, .little)) catch break :lift) orelse break :lift;
+                var reduced = std.json.parseFromSlice(api.ChunkRequest, ctx.allocator, lifted_string.?.reduced, .{ .ignore_unknown_fields = true }) catch break :lift;
+                if (lifted_string.?.restoreMediaData(&reduced.value.input)) break :blk reduced;
+                reduced.deinit();
+            }
+            break :blk (ctx.parseJson(api.ChunkRequest) catch |err|
+                return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = chunkRequestParseErrorMessage(err) })) orelse
+                return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
+        };
         defer parsed.deinit();
         const body = parsed.value;
         const admission_units = self.estimateHttpRequestAdmissionUnits(ctx);
@@ -17189,6 +17327,7 @@ pub const Node = struct {
         self.metrics.incRequest("chunk");
         defer self.metrics.decActive();
 
+        const input_started = requestStageStart();
         var input = parseChunkRequestInputWithAttachments(
             ctx.allocator,
             body.input,
@@ -17196,6 +17335,7 @@ pub const Node = struct {
         ) catch |err|
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = chunkInputParseErrorMessage(err) });
         defer input.deinit(ctx.allocator);
+        requestStageEnd("chunk_input", input_started);
 
         var config = lib_chunker.FixedChunkConfig{};
         if (body.config) |cfg| {
@@ -19023,7 +19163,7 @@ pub const Node = struct {
             session_factory.recommendedKvDTypeForSession(model.session, backend_kind);
         const auto_metal_whole_model = !selected_kv and shouldAutoUseMetalWholeModelGenerate(
             model.session.backend(),
-            graph_mod.metal_executor.supportsSession(model.session),
+            graph_mod.metal_executor.liveExecutorServes(model.session),
             generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config),
             config.prompt_cache_enabled,
             config.speculation_requested,
@@ -19151,6 +19291,26 @@ pub const Node = struct {
                 config.prompt_cache_enabled,
                 generateMessagesHaveMedia(effective_messages),
             );
+        // Models a planned decode step serves batch concurrent requests on
+        // Metal: admission is shared, setup, steps and cleanup take
+        // the model's step lane, and the scheduler hands decode steps of
+        // several sequences to one planned forward (`planned_batch.zig`).
+        // ANTFLY_INFERENCE_PLANNED_BATCH=0 restores exclusive requests.
+        // CUDA's own cooperative path is the default there; opening this to
+        // CUDA takes an explicit ANTFLY_INFERENCE_PLANNED_BATCH_CUDA=1, so
+        // CUDA's default admission is unchanged. There a step that borrows
+        // several requests' admissions takes decode rows only, so the
+        // planned lease keeps prefill chunks out of decode steps
+        // (`acquirePlannedBatchGenerateLease`), and the step's cohort is as
+        // wide as the step (`decoder_step_executor.zig`).
+        const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and
+            (backend_kind == .metal or (backend_kind == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_PLANNED_BATCH_CUDA"))) and
+            effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
+            effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
+            !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
+            @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", true);
+        const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });
         const native_isolated = native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, effective_draft_model_name != null or auto_draft_sibling != null, config.prompt_cache_enabled, want_stream);
@@ -19162,10 +19322,10 @@ pub const Node = struct {
             0;
         const generation_slot = model.generation_admission.acquireWithWork(
             execution_control,
-            !cooperative_cuda and !native_isolated,
+            !cooperative and !native_isolated,
             runtime.scheduler.generation_admission.Limits.forRequests(
                 self.config.max_concurrent_requests,
-                if (cooperative_cuda) self.config.cooperative_execution.max_active_requests else null,
+                if (cooperative_cuda) self.config.cooperative_execution.max_active_requests else if (planned_cooperative) planned_batch_max_requests else null,
             ),
             .{ .prefill_tokens = prompt_tokens - queued_cached_tokens, .decode_tokens = @intCast(configured_max_tokens) },
         ) catch |err| {
@@ -19187,6 +19347,8 @@ pub const Node = struct {
             };
             native_generate_lease = (if (cooperative_cuda)
                 self.acquireCooperativeGenerateLease(coordinator, admission, model.session.executionCapabilities())
+            else if (planned_cooperative)
+                self.acquirePlannedBatchGenerateLease(coordinator, admission, backend_kind == .cuda)
             else
                 self.acquireNativeGenerateLease(coordinator, admission)) catch |err| blk: {
                 // A discovered drafter is an optimization: give back its extra
@@ -19513,7 +19675,7 @@ pub const Node = struct {
             };
             budget_component_count = 2;
         }
-        const isolated_generation = cooperative_cuda or (native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, draft_model_for_generation != null, config.prompt_cache_enabled, want_stream));
+        const isolated_generation = cooperative or (native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, draft_model_for_generation != null, config.prompt_cache_enabled, want_stream));
         var admission_prefill_ceiling = generationPrefillAdmissionCeiling(
             prompt_tokens,
             config.prefill_chunk_size,
@@ -19522,7 +19684,7 @@ pub const Node = struct {
             else
                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
             if (native_generate_lease) |lease| lease.prefill_chunk_size else null,
-            isolated_generation and !cooperative_cuda,
+            isolated_generation and !cooperative,
         );
         if (selected_kv) admission_prefill_ceiling = @min(admission_prefill_ceiling, runtime.kv.selection.defaults.prefill_chunk_rows);
         const speculative_budget_bonus: usize = if (draft_model_for_generation != null and
@@ -19780,7 +19942,7 @@ pub const Node = struct {
         const ExecutionScope = @import("../ops/execution_scope.zig").Scope;
         var setup_scope: ?ExecutionScope = null;
         defer if (setup_scope) |*scope| scope.deinit();
-        if (cooperative_cuda) {
+        if (cooperative) {
             setup_scope = ExecutionScope.acquire(execution_control, .{
                 .mutex = model.nativeGenerationMutex(),
                 .lane = &model.native_generation_step_lane,
@@ -19822,7 +19984,8 @@ pub const Node = struct {
         defer if (draft_kv_manager) |*manager| manager.deinit();
 
         var cb = (blk: {
-            if (comptime build_options.enable_cuda) if (cooperative_cuda) break :blk session_factory.getCoordinatedCudaComputeBackend(model.session, &run_budget, generation_slot.owner_id);
+            if (comptime build_options.enable_cuda) if (cooperative and backend_kind == .cuda) break :blk session_factory.getCoordinatedCudaComputeBackend(model.session, &run_budget, generation_slot.owner_id);
+            if (comptime build_options.enable_metal) if (planned_cooperative and backend_kind == .metal) break :blk session_factory.getCoordinatedMetalComputeBackend(model.session);
             if (comptime build_options.enable_cuda) if (prepared_generation) |prepared| break :blk prepared.acquireBackend(0, execution_allocator, &run_budget);
             if (publication_cleanup) |*owner| break :blk @import("../execution/architecture_session.zig").getComputeBackendWithBudgetAndCleanup(model.session, execution_allocator, &run_budget, .{ .boundary = owner.epoch() });
             break :blk session_factory.getComputeBackendWithBudget(model.session, execution_allocator, &run_budget);
@@ -19834,13 +19997,17 @@ pub const Node = struct {
         };
         var cb_live = true;
         defer if (cb_live) {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
             defer if (cleanup_scope) |*scope| scope.deinit();
             if (cleanup_scope) |*scope| scope.bindCleanup(cb);
-            if (native_host_state) |owned| {
+            // The cooperative Metal compute is shared: its last request
+            // retires it, and no request deinitializes the borrowed view.
+            if (planned_cooperative and backend_kind == .metal) {
+                session_factory.releaseCoordinatedMetalComputeBackend(model.session);
+            } else if (native_host_state) |owned| {
                 cb.deinitWithCleanup(.{ .boundary = owned.cleanupOwner().epoch(), .operation = cb.operationToken() });
             } else if (publication_cleanup) |*owner| {
                 cb.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = cb.operationToken() });
@@ -19928,7 +20095,7 @@ pub const Node = struct {
         else
             null;
         defer if (kv_storage) |*storage| {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
@@ -19949,7 +20116,7 @@ pub const Node = struct {
         // GPU writes, cache lookup/publication and cleanup additionally own the
         // model execution scope: lock order is model execution, then cache KV.
         if (prompt_cache) |cache| decode_state.kv_lock = &cache.mutex;
-        if (cooperative_cuda) {
+        if (cooperative) {
             decode_state.execution_backend = cb;
             decode_state.execution_control = execution_control;
         }
@@ -19960,7 +20127,7 @@ pub const Node = struct {
         }
         var decode_state_live = true;
         defer if (decode_state_live) {
-            var cleanup_scope: ?ExecutionScope = if (cooperative_cuda and setup_scope == null)
+            var cleanup_scope: ?ExecutionScope = if (cooperative and setup_scope == null)
                 ExecutionScope.acquireCleanup(ctx.io, .{ .mutex = model.nativeGenerationMutex(), .lane = &model.native_generation_step_lane, .interactive = true })
             else
                 null;
@@ -20097,8 +20264,8 @@ pub const Node = struct {
             .execution_lock = if (isolated_generation) model.nativeGenerationMutex() else null,
             .generation_admission = &model.generation_admission,
             .request_started_ns = generation_request_started_ns,
-            .execution_gate = if (cooperative_cuda) &model.native_generation_step_lane else null,
-            .execution_contention_wait_ns = if (cooperative_cuda) 100 * std.time.ns_per_us else 0,
+            .execution_gate = if (cooperative) &model.native_generation_step_lane else null,
+            .execution_contention_wait_ns = if (cooperative) 100 * std.time.ns_per_us else 0,
             .draft_cb = if (draft_cb) |cb_value| cb_value else null,
             .draft_diagnostics_binding = if (draft_model_for_generation) |draft| draft.session.invocation_diagnostics else null,
             .draft_gpt_config = draft_gpt_config,
@@ -23174,6 +23341,7 @@ pub const Node = struct {
 
         var chunk_payload: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer chunk_payload.deinit();
+        const streams_reasoning = comptime @hasField(@TypeOf(pipeline.*), "reasoning_callback");
         var stream_ctx = StreamCtx{
             .writer = &writer,
             .stream_id = stream_id,
@@ -23182,7 +23350,7 @@ pub const Node = struct {
             .payload = &chunk_payload,
             .parser = tool_parser,
             .request_context = ctx,
-            .defer_content = shouldDeferStreamContentForReasoning(pipeline, config),
+            .defer_content = shouldDeferStreamContent(pipeline, config),
             .generation_admission = if (comptime @hasField(@TypeOf(pipeline.*), "generation_admission")) pipeline.generation_admission else null,
             .request_started_ns = if (comptime @hasField(@TypeOf(pipeline.*), "request_started_ns")) pipeline.request_started_ns else 0,
         };
@@ -23194,7 +23362,6 @@ pub const Node = struct {
             pipeline.continue_fn = StreamCtx.shouldContinue;
         }
 
-        const streams_reasoning = comptime @hasField(@TypeOf(pipeline.*), "reasoning_callback");
         if (streams_reasoning) {
             pipeline.reasoning_ctx = @ptrCast(&stream_ctx);
             pipeline.reasoning_callback = StreamCtx.onReasoning;
@@ -24530,11 +24697,17 @@ pub const Node = struct {
     }
 
     pub fn readDocumentsJsonWithControl(self: *Node, a: std.mem.Allocator, json: []const u8, control: InferenceExecutionControl) ![]u8 {
-        return self.documentOperationJson(a, json, control, .read, null);
+        return self.documentOperationJson(a, json, null, control, .read, null);
+    }
+
+    /// `readDocumentsJsonWithControl` for a caller that already parsed `json`
+    /// into `root` (rejecting duplicate keys); the body is not scanned again.
+    fn readParsedDocumentsWithControl(self: *Node, a: std.mem.Allocator, json: []const u8, root: std.json.Value, control: InferenceExecutionControl) ![]u8 {
+        return self.documentOperationJson(a, json, root, control, .read, null);
     }
 
     pub fn extractDocumentsJsonWithControl(self: *Node, a: std.mem.Allocator, json: []const u8, control: InferenceExecutionControl) ![]u8 {
-        return self.documentOperationJson(a, json, control, .extract, null);
+        return self.documentOperationJson(a, json, null, control, .extract, null);
     }
 
     fn admitDocumentHost(self: *Node, bytes: usize) !runtime.tier.memory.AdmissionLease {
@@ -24552,7 +24725,7 @@ pub const Node = struct {
         }
     }
 
-    fn documentOperationJson(self: *Node, output: std.mem.Allocator, json: []const u8, supplied: InferenceExecutionControl, operation: enum { read, extract }, encoded: ?document_service.Attachments) ![]u8 {
+    fn documentOperationJson(self: *Node, output: std.mem.Allocator, json: []const u8, parsed_root: ?std.json.Value, supplied: InferenceExecutionControl, operation: enum { read, extract }, encoded: ?document_service.Attachments) ![]u8 {
         const Admission = struct {
             fn acquire(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
                 const node: *Node = @ptrCast(@alignCast(raw));
@@ -24566,11 +24739,16 @@ pub const Node = struct {
         var control = self.bindExecutionControl(null, supplied);
         var request_slot = try ReadRequestSlot.acquire(self, &control);
         defer request_slot.deinit();
+        // The typed request the service parsed reports `retain_artifact`,
+        // so retention does not parse the body a second time.
+        var retain_artifact = false;
         const result = (switch (operation) {
-            .read => if (encoded) |request| switch (request) {
-                .images => |images| document_service.Service(Node).readEncodedJson(self, a, json, images, control),
-                .audio, .framed_images => document_service.Service(Node).readAttachedJson(self, a, json, control, request),
-            } else document_service.Service(Node).readJson(self, a, json, control),
+            .read => if (encoded != null and encoded.? == .images)
+                document_service.Service(Node).readEncodedJson(self, a, json, encoded.?.images, control)
+            else if (document_service.Service(Node).readBody(self, a, .{ .bytes = json, .root = parsed_root }, control, encoded)) |read| read_result: {
+                retain_artifact = read.retain_artifact;
+                break :read_result read.json;
+            } else |err| err,
             .extract => document_service.Service(Node).extractJson(self, a, json, control),
         }) catch |err| {
             if (err == error.OutOfMemory) {
@@ -24581,9 +24759,7 @@ pub const Node = struct {
         };
         defer a.free(result);
         if (operation == .read and (encoded == null or encoded.? != .images)) {
-            const request = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
-            const retain = cloudflare_provider.field(request, "retain_artifact");
-            if (retain != null and retain.? == .bool and retain.?.bool) {
+            if (retain_artifact) {
                 // Timer failure disables optional retention; reading still succeeds.
                 self.document_artifacts.startMaintenance(self.allocator, self.session_manager.io, platform.time.monotonicNs) catch return output.dupe(u8, result);
                 const Lease = struct {
@@ -24796,7 +24972,7 @@ pub const Node = struct {
         const selected = if (binding.operation == .read) try self.resolveReadRequestModelSelection(a, io, binding.model) else try self.resolveRequestModelSelection(a, io, binding.model, if (binding.operation == .decide) "deciders" else "extractors");
         const path = selected.path;
         errdefer a.free(path);
-        var manifest = try self.loadBoundManifest(a, path, true, self.bindModelSelection(selected, null));
+        var manifest = try self.loadBoundListingManifest(a, path, self.bindModelSelection(selected, null));
         defer manifest.deinit();
         switch (binding.operation) {
             .read => {
@@ -24998,6 +25174,17 @@ pub const Node = struct {
         const io = self.inferenceIo(a, null, &owned_io);
         var budget = RequestMediaBudget.init(@min(max_bytes, requestMediaMaxBytes(self)));
         return downloadRemoteContentWithBudgetForRequestWithContext(self, a, .{ .io = io, .control = control }, url, &budget);
+    }
+
+    /// `documentDownload` for an inline source the document service already
+    /// validated in this request. Budget, content security, cancellation and
+    /// deadline policy are the same; only the repeated validity scan is gone.
+    pub fn documentDownloadValidated(self: *Node, a: std.mem.Allocator, validated: data_uri_mod.Validated, max_bytes: usize, control: InferenceExecutionControl) !scraping.DownloadedContent {
+        var owned_io: ?std.Io.Threaded = null;
+        defer if (owned_io) |*owned| owned.deinit();
+        const io = self.inferenceIo(a, null, &owned_io);
+        var budget = RequestMediaBudget.init(@min(max_bytes, requestMediaMaxBytes(self)));
+        return downloadRemoteContentWithBudgetForRequestSource(self, a, .{ .io = io, .control = control }, .{ .validated = validated }, &budget);
     }
 
     /// Credentials outlive individual document runs. A stable allocation keeps
@@ -25350,7 +25537,7 @@ pub const Node = struct {
             const effective = hostedAudioOptions(cfg, options);
             return transcribing_api.validateReadOptions(cfg, .{ .language = effective.language, .timestamps = effective.timestamps, .diarization = readDiarizationOptions(effective.diarization) });
         }
-        var manifest = try manifest_mod.loadListingFromDir(a, path);
+        var manifest = try self.loadListingManifest(a, path);
         defer manifest.deinit();
         if (!try self.supportsDocumentAudio(&manifest)) return error.DocumentCapabilityMismatch;
         try @import("../documents/audio.zig").capabilities(manifest.model_type == .transcriber).validate(options);
@@ -25381,7 +25568,7 @@ pub const Node = struct {
         if (self.hostedAudioReader(model_path)) |cfg| return self.readHostedAudio(a, model_path, cfg, bytes, options, supplied_control, run);
         const control = self.bindExecutionControl(null, supplied_control);
         try control.check();
-        var manifest = try manifest_mod.loadListingFromDir(a, model_path);
+        var manifest = try self.loadListingManifest(a, model_path);
         defer manifest.deinit();
         const transcriber = manifest.model_type == .transcriber;
         const audio_admission = audioDecodeAdmission(self, bytes.len);
@@ -25986,7 +26173,7 @@ pub const Node = struct {
             if (metadata.value == .object) if (metadata.value.object.get("audio")) |audio| {
                 if (audio != .string or envelope.attachments.len != 1 or !std.mem.eql(u8, audio.string, "attachment:0")) return ctx.status(400).json(.{ .@"error" = "InvalidAudioAttachment" });
                 const attachment = envelope.attachments[0];
-                const result = self.documentOperationJson(ctx.allocator, envelope.metadata, httpInferenceExecutionControl(self, ctx), .read, .{ .audio = .{ .bytes = attachment.data, .mime_type = attachment.mime_type } }) catch |err| return documentFailureResponse(ctx, err);
+                const result = self.documentOperationJson(ctx.allocator, envelope.metadata, null, httpInferenceExecutionControl(self, ctx), .read, .{ .audio = .{ .bytes = attachment.data, .mime_type = attachment.mime_type } }) catch |err| return documentFailureResponse(ctx, err);
                 defer ctx.allocator.free(result);
                 _ = ctx.response.body(result);
                 try ctx.setHeader("content-type", "application/json");
@@ -26014,7 +26201,7 @@ pub const Node = struct {
                     if (forms != 1) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "read requires exactly one input form" });
                     if (object.get("audio")) |audio| {
                         if (audio != .string or audio.string.len == 0 or (object.get("model") == null) or object.get("model").? != .string or std.mem.trim(u8, object.get("model").?.string, " \t\r\n").len == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
-                        const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
+                        const result = self.readParsedDocumentsWithControl(ctx.allocator, raw, parsed_document.value, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
                         defer ctx.allocator.free(result);
                         try ctx.setHeader("content-type", "application/json");
                         _ = ctx.response.body(result);
@@ -26025,7 +26212,7 @@ pub const Node = struct {
                     var diagnostic = @import("../execution_control.zig").DocumentDiagnostic{};
                     var ctl = httpInferenceExecutionControl(self, ctx);
                     ctl.document_diagnostic = &diagnostic;
-                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, ctl) catch |err| {
+                    const result = self.readParsedDocumentsWithControl(ctx.allocator, raw, parsed_document.value, ctl) catch |err| {
                         if (err == error.InvalidDocumentSelection and diagnostic.page_count != null)
                             return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Selected page exceeds the source page count", .page_count = diagnostic.page_count });
                         if (err == error.DocumentOutputTooLarge and diagnostic.max_output_bytes != 0)
@@ -26111,7 +26298,7 @@ pub const Node = struct {
                 validateEncodedImageMime(attachment.mime_type, attachment.data) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
                 image.* = .{ .bytes = attachment.data, .mime_type = attachment.mime_type };
             }
-            const result = self.documentOperationJson(ctx.allocator, envelope.metadata, execution_control, .read, .{
+            const result = self.documentOperationJson(ctx.allocator, envelope.metadata, null, execution_control, .read, .{
                 .framed_images = .{ .images = encoded[0..attachment_indexes.len] },
             }) catch |err| return documentFailureResponse(ctx, err);
             defer ctx.allocator.free(result);
@@ -26649,6 +26836,14 @@ pub const Node = struct {
             };
         }
 
+        /// The window after the one transcribed next (`long_transcription`).
+        pub fn expectNext(self: *TranscriberPipeline, samples: ?[]const f32) void {
+            switch (self.*) {
+                .whisper => {},
+                .parakeet => |*pipeline| pipeline.expectNext(samples),
+            }
+        }
+
         pub fn transcribePcmConditionedObserved(self: *TranscriberPipeline, samples: []const f32, rate: u32, prefix: []const i32, observation: *transcription_mod.WindowDecodeObservation) !transcription_mod.TranscribeResult {
             return switch (self.*) {
                 .whisper => |*pipeline| pipeline.transcribePcmConditionedObserved(samples, rate, prefix, observation),
@@ -26808,7 +27003,29 @@ pub const Node = struct {
         errdefer transcriber.deinit();
         const model_path = transcriber.model_path orelse return error.ModelNotFound;
         stage.* = .manifest;
-        transcriber.manifest = try self.loadBoundManifest(allocator, model_path, false, control);
+        // A cold load decides the layout from the directory: an
+        // encoder/decoder pair runs as a composite, anything else binds the
+        // single-directory runtime and records that on it. A warm request of
+        // the same managed generation reuses that recorded decision, with the
+        // runtime's manifest, instead of reading the directory again; the
+        // cached lookup checks the request's publication like a load does.
+        // Without a recorded decision the request takes the cold path.
+        var warm: ?model_manager_mod.ModelHandle = if (platform.env.getenvBool("ANTFLY_TRANSCRIBER_DISABLE_WARM_RUNTIME"))
+            null
+        else
+            try self.model_manager.acquireCachedFromDirWithControl(model_path, control);
+        defer if (warm) |*handle| handle.release();
+        if (warm) |*handle| {
+            const loaded = handle.get();
+            if (loaded.manifest.managed_publication == null or !loaded.transcriber_single_directory.load(.acquire)) {
+                handle.release();
+                warm = null;
+            }
+        }
+        transcriber.manifest = if (warm) |*handle|
+            try handle.get().manifest.clone(allocator)
+        else
+            try self.loadBoundManifest(allocator, model_path, false, control);
         const manifest = &transcriber.manifest.?;
         stage.* = .contract;
         const executor_contract = try resolvedInferenceExecutorContract(self, "transcribe", manifest);
@@ -26831,7 +27048,11 @@ pub const Node = struct {
             return;
         }
         const enc_dec_mod = @import("../pipelines/encoder_decoder.zig");
-        if (enc_dec_mod.findEncoderDecoderPaths(allocator, model_path)) |paths| {
+        if (warm != null) {
+            transcriber.model_handle = warm;
+            warm = null;
+            try bindWhisperModel(transcriber, stage);
+        } else if (enc_dec_mod.findEncoderDecoderPaths(allocator, model_path)) |paths| {
             defer allocator.free(paths.encoder);
             defer allocator.free(paths.decoder);
             transcriber.composite_handle = try self.model_manager.acquireCompositeRuntime(
@@ -26849,23 +27070,29 @@ pub const Node = struct {
             transcriber.prompt_cache = if (assets.prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
         } else |_| {
             transcriber.model_handle = try self.model_manager.acquireFromDirWithControl(model_path, control);
-            const model = transcriber.model_handle.?.get();
-            stage.* = .unsupported_model;
-            const whisper_config = session_factory.getWhisperConfig(model.session) orelse return error.UnsupportedTranscriberProvider;
-            transcriber.encoder = model.session;
-            transcriber.decoder = model.session;
-            transcriber.tokenizer = model.getTokenizer();
-            transcriber.decoder_config = .{
-                .max_length = @intCast(whisper_config.max_target_positions),
-                .decoder_start_token_id = whisper_config.decoder_start_token_id,
-                .vocab_size = whisper_config.vocab_size,
-                .eos_token_id = whisper_config.eos_token_id,
-                .pad_token_id = whisper_config.pad_token_id,
-                .n_mels = whisper_config.num_mel_bins,
-            };
-            stage.* = .prompt_cache;
-            transcriber.prompt_cache = if (model.whisper_prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
+            try bindWhisperModel(transcriber, stage);
+            transcriber.model_handle.?.get().transcriber_single_directory.store(true, .release);
         }
+    }
+
+    /// Bind the single-directory Whisper checkpoint `model_handle` pins.
+    fn bindWhisperModel(transcriber: *TranscriberRuntime, stage: *TranscriberRuntimeStage) !void {
+        const model = transcriber.model_handle.?.get();
+        stage.* = .unsupported_model;
+        const whisper_config = session_factory.getWhisperConfig(model.session) orelse return error.UnsupportedTranscriberProvider;
+        transcriber.encoder = model.session;
+        transcriber.decoder = model.session;
+        transcriber.tokenizer = model.getTokenizer();
+        transcriber.decoder_config = .{
+            .max_length = @intCast(whisper_config.max_target_positions),
+            .decoder_start_token_id = whisper_config.decoder_start_token_id,
+            .vocab_size = whisper_config.vocab_size,
+            .eos_token_id = whisper_config.eos_token_id,
+            .pad_token_id = whisper_config.pad_token_id,
+            .n_mels = whisper_config.num_mel_bins,
+        };
+        stage.* = .prompt_cache;
+        transcriber.prompt_cache = if (model.whisper_prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
     }
 
     fn transcriberRuntimeFailureResponse(ctx: *httpx.Context, stage: TranscriberRuntimeStage, err: anyerror) !httpx.Response {
@@ -43031,6 +43258,44 @@ test "bounded remote content helper enforces cumulative data URI bytes" {
     try std.testing.expectEqual(first_uri.len, budget.used_bytes);
 }
 
+test "validated inline source download charges and bounds like its URI text" {
+    const alloc = std.testing.allocator;
+    var node: Node = undefined;
+    node.selector_cache = null;
+    node.config = .{};
+    const uri = "data:audio/wav;base64,YWJj";
+    const validated = try data_uri_mod.validate(uri);
+
+    var text_budget = RequestMediaBudget.init(uri.len + 1);
+    var from_text = try downloadRemoteContentWithBudgetForRequest(&node, alloc, uri, &text_budget);
+    defer from_text.deinit(alloc);
+    var carried_budget = RequestMediaBudget.init(uri.len + 1);
+    var carried = try downloadRemoteContentWithBudgetForRequestSource(&node, alloc, null, .{ .validated = validated }, &carried_budget);
+    defer carried.deinit(alloc);
+    try std.testing.expectEqualStrings(from_text.content_type, carried.content_type);
+    try std.testing.expectEqualStrings("abc", carried.data);
+    try std.testing.expectEqualSlices(u8, from_text.data, carried.data);
+    try std.testing.expectEqual(uri.len, text_budget.used_bytes);
+    try std.testing.expectEqual(text_budget.used_bytes, carried_budget.used_bytes);
+
+    // The encoded-source ceiling rejects before the decoded copy is made.
+    try std.testing.expectError(
+        error.RemoteContentTooLarge,
+        downloadRemoteContentWithBudgetForRequestSource(&node, std.testing.failing_allocator, null, .{ .validated = validated }, &carried_budget),
+    );
+    try std.testing.expectEqual(uri.len, carried_budget.used_bytes);
+    var short_budget = RequestMediaBudget.init(uri.len - 1);
+    try std.testing.expectError(
+        error.RemoteContentTooLarge,
+        downloadRemoteContentWithBudgetForRequestSource(&node, std.testing.failing_allocator, null, .{ .validated = validated }, &short_budget),
+    );
+    try std.testing.expectError(
+        error.RemoteContentTooLarge,
+        downloadRemoteContentWithBudgetForRequest(&node, std.testing.failing_allocator, uri, &short_budget),
+    );
+    try std.testing.expectEqual(@as(usize, 0), short_budget.used_bytes);
+}
+
 test "inline media budgets charge encoded sources before decoding" {
     const alloc = std.testing.allocator;
     resetRequestWorkTestCounters();
@@ -43550,6 +43815,183 @@ fn chunkInputWorkingAdmission(
         else
             lib_chunker.default_max_chunk_owned_output_bytes,
     };
+}
+
+/// `ANTFLY_REQUEST_STAGE_TRACE=1` prints one line per request stage of the
+/// chunk endpoint and of each speaker analysis step.
+fn requestStageStart() u64 {
+    return if (platform.env.getenvBool("ANTFLY_REQUEST_STAGE_TRACE")) platform.time.monotonicNs() else 0;
+}
+
+fn requestStageEnd(comptime name: []const u8, start: u64) void {
+    if (start == 0) return;
+    const now = platform.time.monotonicNs();
+    std.debug.print("request_stage: name=" ++ name ++ " start_ms={d:.3} ms={d:.3}\n", .{ @as(f64, @floatFromInt(start)) / std.time.ns_per_ms, @as(f64, @floatFromInt(now -| start)) / std.time.ns_per_ms });
+}
+
+/// One long string literal taken out of a JSON body before it is parsed.
+/// The JSON scanner reads a string a byte at a time, which for a base64
+/// media payload of several megabytes costs more than every other host
+/// stage of the request together. A literal made only of standard base64
+/// characters (`A-Z a-z 0-9 + / =`) equals its value, so it needs no scan
+/// beyond finding its end. Any other byte in the literal (a backslash, a
+/// control byte, a space, a non-ASCII byte) leaves it to the JSON scanner.
+/// The body is parsed with the options `Context.parseJson` uses; a body the
+/// reduced parse rejects, or one whose token does not land in a media
+/// input's `data`, is parsed whole, so the same requests are accepted and
+/// a rejected one gets the error of the whole-body parse.
+const LiftedJsonString = struct {
+    /// The literal's content inside the original body.
+    value: []const u8,
+    /// The body with the literal's content replaced by `token`.
+    reduced: []u8,
+    /// Printable ASCII built around a per-request nonce, so no client can
+    /// put this value into a body itself.
+    token: [token_len]u8,
+
+    const token_len = 39;
+    const minimum_len = 64 * 1024;
+
+    fn deinit(self: *LiftedJsonString, allocator: std.mem.Allocator) void {
+        allocator.free(self.reduced);
+        self.* = undefined;
+    }
+
+    /// The first string literal of at least `minimum_len` base64 bytes, or
+    /// null. Outside string literals JSON has no quote, so every quote met
+    /// between literals opens one; a malformed body yields null or a body
+    /// that is malformed in the same way.
+    fn find(raw: []const u8) ?struct { start: usize, end: usize } {
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, raw, pos, '"')) |open| {
+            var close = open + 1;
+            while (true) {
+                close = std.mem.indexOfScalarPos(u8, raw, close, '"') orelse return null;
+                var escapes: usize = 0;
+                while (close - 1 - escapes > open and raw[close - 1 - escapes] == '\\') escapes += 1;
+                if (escapes % 2 == 0) break;
+                close += 1;
+            }
+            if (close - (open + 1) >= minimum_len and plain(raw[open + 1 .. close])) return .{ .start = open + 1, .end = close };
+            pos = close + 1;
+        }
+        return null;
+    }
+
+    /// Every byte is in the standard base64 alphabet or its padding.
+    fn plain(bytes: []const u8) bool {
+        const Block = @Vector(32, u8);
+        const splat = struct {
+            fn of(byte: u8) Block {
+                return @splat(byte);
+            }
+        }.of;
+        var i: usize = 0;
+        while (i + 32 <= bytes.len) : (i += 32) {
+            const block: Block = bytes[i..][0..32].*;
+            // Letters fold to one range: clearing bit 5 maps a-z onto A-Z
+            // and moves no other byte into that range.
+            const folded = block & splat(0xdf);
+            const letter = (folded >= splat('A')) & (folded <= splat('Z'));
+            const digit = (block >= splat('0')) & (block <= splat('9'));
+            const other = (block == splat('+')) | (block == splat('/')) | (block == splat('='));
+            if (!@reduce(.And, letter | digit | other)) return false;
+        }
+        for (bytes[i..]) |byte| switch (byte) {
+            'A'...'Z', 'a'...'z', '0'...'9', '+', '/', '=' => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    fn init(allocator: std.mem.Allocator, raw: []const u8, nonce: u64) !?LiftedJsonString {
+        const range = find(raw) orelse return null;
+        var token: [token_len]u8 = undefined;
+        _ = std.fmt.bufPrint(&token, "#antfly-lifted-string-{x:0>16}#", .{nonce}) catch unreachable;
+        const reduced = try allocator.alloc(u8, range.start + token.len + (raw.len - range.end));
+        @memcpy(reduced[0..range.start], raw[0..range.start]);
+        @memcpy(reduced[range.start..][0..token.len], &token);
+        @memcpy(reduced[range.start + token.len ..], raw[range.end..]);
+        return .{ .value = raw[range.start..range.end], .reduced = reduced, .token = token };
+    }
+
+    /// Put the lifted value back where the parsed request holds the token:
+    /// the `data` of a media input. False when the token landed anywhere
+    /// else, in which case the caller parses the original body.
+    fn restoreMediaData(self: *const LiftedJsonString, input: *std.json.Value) bool {
+        if (input.* != .object) return false;
+        const kind = input.object.get("type") orelse return false;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "media")) return false;
+        const data = input.object.getPtr("data") orelse return false;
+        if (data.* != .string or !std.mem.eql(u8, data.string, &self.token)) return false;
+        data.* = .{ .string = self.value };
+        return true;
+    }
+};
+
+test "a long plain JSON string is lifted and restored as media data" {
+    const a = std.testing.allocator;
+    const payload = try a.alloc(u8, LiftedJsonString.minimum_len + 7);
+    defer a.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i % 64];
+    const body = try std.fmt.allocPrint(a, "{{\"note\":\"a \\\"quoted\\\\\\\" word\",\"input\":{{\"type\":\"media\",\"mime_type\":\"audio/wav\",\"data\":\"{s}\"}},\"tail\":[1,\"x\"]}}", .{payload});
+    defer a.free(body);
+    var lifted = (try LiftedJsonString.init(a, body, 0x0123456789abcdef)).?;
+    defer lifted.deinit(a);
+    try std.testing.expectEqualStrings(payload, lifted.value);
+    try std.testing.expect(lifted.reduced.len < 256);
+    try std.testing.expectEqual(@as(usize, LiftedJsonString.token_len), std.mem.indexOfScalarPos(u8, &lifted.token, 1, '#').? + 1);
+    const Shape = struct { note: []const u8, input: std.json.Value, tail: std.json.Value };
+    var parsed = try std.json.parseFromSlice(Shape, a, lifted.reduced, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("a \"quoted\\\" word", parsed.value.note);
+    try std.testing.expect(lifted.restoreMediaData(&parsed.value.input));
+    try std.testing.expectEqualStrings(payload, parsed.value.input.object.get("data").?.string);
+    // The same literal as a text input is not media data: the caller
+    // parses the original body.
+    const text_body = try std.fmt.allocPrint(a, "{{\"input\":{{\"type\":\"text\",\"text\":\"{s}\"}}}}", .{payload});
+    defer a.free(text_body);
+    var text_lifted = (try LiftedJsonString.init(a, text_body, 1)).?;
+    defer text_lifted.deinit(a);
+    var text_parsed = try std.json.parseFromSlice(struct { input: std.json.Value }, a, text_lifted.reduced, .{});
+    defer text_parsed.deinit();
+    try std.testing.expect(!text_lifted.restoreMediaData(&text_parsed.value.input));
+    // A client that writes a token of its own cannot have it restored: the
+    // nonce differs.
+    const forged = try std.fmt.allocPrint(a, "{{\"input\":{{\"type\":\"media\",\"data\":\"#antfly-lifted-string-0000000000000001#\"}},\"pad\":\"{s}\"}}", .{payload});
+    defer a.free(forged);
+    var forged_lifted = (try LiftedJsonString.init(a, forged, 2)).?;
+    defer forged_lifted.deinit(a);
+    var forged_parsed = try std.json.parseFromSlice(struct { input: std.json.Value, pad: []const u8 }, a, forged_lifted.reduced, .{});
+    defer forged_parsed.deinit();
+    try std.testing.expect(!forged_lifted.restoreMediaData(&forged_parsed.value.input));
+    // Escapes, control bytes, non-ASCII bytes, printable bytes outside the
+    // base64 alphabet and short literals stay with the JSON scanner. Both
+    // the vector blocks and the scalar tail see each of them.
+    for ([_]u8{ ' ', '#', '-', '_', '.', ',', ':', '@', '[', '`', '{', '~', 0x7f, 0x09, 0x1f, 0x00, 0x80, 0xff, '*', '\'' }) |byte| {
+        for ([_]usize{ 5, payload.len - 3 }) |at| {
+            const saved = payload[at];
+            payload[at] = byte;
+            defer payload[at] = saved;
+            const body_with = try std.fmt.allocPrint(a, "{{\"data\":\"{s}\"}}", .{payload});
+            defer a.free(body_with);
+            try std.testing.expect(try LiftedJsonString.init(a, body_with, 7) == null);
+        }
+    }
+    try std.testing.expect(LiftedJsonString.plain("QUJDRA=="));
+    try std.testing.expect(LiftedJsonString.plain("AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/=AZaz09+/="));
+    payload[100] = '\\';
+    payload[101] = 'n';
+    const escaped = try std.fmt.allocPrint(a, "{{\"data\":\"{s}\"}}", .{payload});
+    defer a.free(escaped);
+    try std.testing.expect(try LiftedJsonString.init(a, escaped, 3) == null);
+    payload[100] = 0xc3;
+    payload[101] = 0xa9;
+    const accented = try std.fmt.allocPrint(a, "{{\"data\":\"{s}\"}}", .{payload});
+    defer a.free(accented);
+    try std.testing.expect(try LiftedJsonString.init(a, accented, 4) == null);
+    try std.testing.expect(try LiftedJsonString.init(a, "{\"data\":\"short\"}", 5) == null);
+    try std.testing.expect(try LiftedJsonString.init(a, "{\"data\":\"unterminated", 6) == null);
 }
 
 fn parseChunkRequestInputWithAttachments(
@@ -48348,6 +48790,31 @@ fn downloadRemoteContentWithBudgetForRequestOptionalContext(
     url: []const u8,
     budget: *RequestMediaBudget,
 ) !scraping.DownloadedContent {
+    return downloadRemoteContentWithBudgetForRequestSource(self, alloc, request_context, .{ .url = url }, budget);
+}
+
+/// A media source for one request: a URL still to be parsed and validated, or
+/// an inline data URI whose validation the caller already holds.
+const RequestMediaSource = union(enum) {
+    url: []const u8,
+    validated: data_uri_mod.Validated,
+
+    fn text(self: RequestMediaSource) []const u8 {
+        return switch (self) {
+            .url => |url| url,
+            .validated => |validated| validated.uri,
+        };
+    }
+};
+
+fn downloadRemoteContentWithBudgetForRequestSource(
+    self: *Node,
+    alloc: std.mem.Allocator,
+    request_context: ?InferenceDownloadRequestContext,
+    source: RequestMediaSource,
+    budget: *RequestMediaBudget,
+) !scraping.DownloadedContent {
+    const url = source.text();
     const remaining = budget.remaining();
     // data: URLs are already resident in the request body. Enforce the
     // encoded-source ceiling before allocating their decoded payload; remote
@@ -48372,7 +48839,7 @@ fn downloadRemoteContentWithBudgetForRequestOptionalContext(
     var downloaded = downloadContentForInferenceRequest(
         alloc,
         request_context,
-        url,
+        source,
         &bounded_security,
         s3_credentials,
     ) catch |err| return normalizeRemoteContentRequestError(err);
@@ -48814,7 +49281,7 @@ fn downloadReadBatchContentOptionalContext(
     // absent or empty override into an allow-all policy for this read path.
     var bounded_security = boundedReadContentSecurity(effectiveRequestContentSecurity(self), url, remaining_u64, inline_content_trust);
     const s3_credentials = if (self.config.s3_credentials) |*cfg| cfg else null;
-    return downloadContentForInferenceRequest(alloc, request_context, url, &bounded_security, s3_credentials);
+    return downloadContentForInferenceRequest(alloc, request_context, .{ .url = url }, &bounded_security, s3_credentials);
 }
 
 fn downloadReadBatchContentForRequest(
@@ -50570,6 +51037,58 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
     defer freeDirectDenseVectors(a, native_batch.vectors);
     try std.testing.expectEqual(.native_batch, native_batch.execution);
     for (native_batch.vectors) |vector| for (vector, batched.vectors[0]) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, @as(f32, if (metal) 1e-3 else 1e-4));
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+}
+
+test "embeddinggemma2 audio reaches the real HTTP /embed handler and matches the direct pipeline call" {
+    // The CLI (native_embed.zig / grouped.embed) has always exercised audio
+    // for EmbeddingGemma 2. Nothing previously sent raw audio bytes through
+    // the actual HTTP handler (node.createEmbedding) against a real model:
+    // this pins that path end to end, rather than only the request parsing
+    // helpers exercised by "EmbeddingGemma2 ordered audio preserves MIME
+    // hints through HTTP native and broker admission".
+    const model = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
+    const audio_path = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_AUDIO_TEST_CLIP") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .models_dir = std.fs.path.dirname(model).?, .allow_unknown_models = true, .process_termination_available = true, .generation_budget_overrides = .{ .host_limit_bytes = 6 * 1024 * 1024 * 1024, .backend_limit_bytes = 12 * 1024 * 1024 * 1024, .combined_limit_bytes = 18 * 1024 * 1024 * 1024, .scratch_limit_bytes = 8 * 1024 * 1024 * 1024 } });
+    defer node.deinit();
+    try node.attachIo(std.testing.io);
+    node.model_manager.session_manager.required_backend = if (platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL")) .metal else .native;
+    var handle = try node.model_manager.acquireFromDirWithControl(model, node.extractionExecutionControl(null));
+    defer handle.release();
+    const loaded = handle.get();
+    const file = @import("../util/c_file.zig");
+    const audio_bytes = try file.readFile(a, audio_path);
+    defer a.free(audio_bytes);
+
+    // Reference: the same call the CLI makes, bypassing the HTTP layer.
+    const grouped = @import("../pipelines/embedding_gemma2.zig");
+    const reference = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &.{.{ .audio = .{ .bytes = audio_bytes } }} }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
+    defer a.free(reference.vector);
+    try std.testing.expect(reference.vector.len > 0);
+
+    // Candidate: a genuine HTTP POST through node.createEmbedding, encoding
+    // the clip as a base64 "media" content part, exactly as a real client
+    // would send it over the wire.
+    const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(audio_bytes.len));
+    defer a.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, audio_bytes);
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\",\"input\":{{\"content\":[{{\"type\":\"media\",\"mime_type\":\"audio/wav\",\"data\":\"{s}\"}}]}}}}", .{ std.fs.path.basename(model), encoded });
+    defer a.free(body);
+    var request = try httpx.Request.init(a, .POST, "/embed");
+    defer request.deinit();
+    request.body = body;
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.createEmbedding(&ctx);
+    defer response.deinit();
+    errdefer std.debug.print("embeddinggemma2 http_audio status={d} body={s}\n", .{ response.status.code, response.body orelse "" });
+    try std.testing.expectEqual(@as(u16, 200), response.status.code);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+    defer parsed.deinit();
+    const vector = parsed.value.object.get("data").?.array.items[0].object.get("embedding").?.array.items;
+    try std.testing.expectEqual(reference.vector.len, vector.len);
+    for (vector, reference.vector) |x, y| try std.testing.expectApproxEqAbs(@as(f64, y), x.float, 1e-5);
     try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
 }
 
@@ -55229,6 +55748,9 @@ const MediaOutputExecution = struct {
     speaker_provider: ?audio_providers.Provider = null,
     speaker_fork: ?audio_providers.Fork = null,
     speaker_scratch: std.mem.Allocator = undefined,
+    /// When this execution last wrote a speaker checkpoint to disk, or
+    /// started its first analysis step (`durableSpeakerCheckpointDue`).
+    speaker_checkpoint_at_ns: u64 = 0,
     speaker_cache_admission: ?@import("../pipelines/media_index_cache.zig").Cache.Admission = null,
     frame_arena: ?std.heap.ArenaAllocator = null,
     prepared_frames: [16][32]?[]const f32 = @splat(@splat(null)),
@@ -56444,12 +56966,38 @@ const MediaOutputExecution = struct {
                 if (work != null) self.retireSupersededParked(state);
             }
             if (count == 0) return;
-            if ((next_window + 1) % 16 == 0) checkpointSpeakers(self, true);
+            if ((next_window + 1) % (speaker_checkpoint_frames / speakerStepFrames()) == 0) checkpointSpeakers(self, self.durableSpeakerCheckpointDue());
         }
     }
 
-    /// Spectrogram frames (10 ms each) analyzed per step: 16 encoder frames.
-    const speaker_step_frames: u64 = 128;
+    /// Spectrogram frames (10 ms each) analyzed per step: 128 encoder frames.
+    /// The offline profile finalizes a 27.2 s chunk at a time, so a shorter
+    /// step reports nothing sooner and only adds an embed round trip and a
+    /// state encode per 1.28 s of audio. `ANTFLY_SPEAKER_WIDE_STEPS=0`
+    /// restores 16 encoder frames per step.
+    fn speakerStepFrames() u64 {
+        return if (platform.env.getenvBoolDefault("ANTFLY_SPEAKER_WIDE_STEPS", true)) 1024 else 128;
+    }
+
+    /// Spectrogram frames between speaker checkpoints.
+    const speaker_checkpoint_frames: u64 = 2048;
+
+    /// Whether the checkpoint at this boundary also goes to disk. Every
+    /// boundary publishes to the memory cache, where waiters on the same
+    /// source read it. The disk copy exists to bound the work a crash loses,
+    /// and a disk write (two hashes of the snapshot, a write and an fsync)
+    /// costs about as much as a twentieth of the 20 s of audio it covers on
+    /// an accelerator, so it is taken at most once per
+    /// `ANTFLY_SPEAKER_CHECKPOINT_INTERVAL_MS` of wall time (default 250; 0
+    /// writes at every boundary). The end of the analysis always writes.
+    fn durableSpeakerCheckpointDue(self: *MediaOutputExecution) bool {
+        const interval_ms: u64 = if (platform.env.getenv("ANTFLY_SPEAKER_CHECKPOINT_INTERVAL_MS")) |value| std.fmt.parseInt(u64, value, 10) catch 250 else 250;
+        if (interval_ms == 0) return true;
+        const now = platform.time.monotonicNs();
+        if (now -| self.speaker_checkpoint_at_ns < interval_ms * std.time.ns_per_ms) return false;
+        self.speaker_checkpoint_at_ns = now;
+        return true;
+    }
 
     /// One analysis step: read the source audio the next frames need,
     /// resample it to 16 kHz exactly as a whole-recording pass would, push it
@@ -56459,20 +57007,28 @@ const MediaOutputExecution = struct {
         const scratch = self.speaker_scratch;
         try self.ensureAnalyzer(state, i, work);
         const analyzer = &state.analyzer.?;
-        const step = try analysis.readStep(analyzer, provider, scratch, speaker_step_frames);
+        const step_frames = speakerStepFrames();
+        if (self.speaker_checkpoint_at_ns == 0) self.speaker_checkpoint_at_ns = platform.time.monotonicNs();
+        const read_started = requestStageStart();
+        const step = try analysis.readStep(analyzer, provider, scratch, step_frames);
         defer scratch.free(step.pcm);
+        requestStageEnd("speaker_read", read_started);
+        const advance_started = requestStageStart();
         _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
         var regions: std.ArrayListUnmanaged(speakers.Span) = .empty;
         defer regions.deinit(self.allocator);
         while (true) {
             const backend = try self.analysisBackend(state);
             _ = self.node.speaker_analysis_model_runs.fetchAdd(1, .monotonic);
-            analyzer.advance(backend, step.pcm, step.first, step.total, speaker_step_frames, &regions) catch |err| {
+            analyzer.advance(backend, step.pcm, step.first, step.total, step_frames, &regions) catch |err| {
                 if (!self.reclaimForRequiredSpeaker(work, err)) return err;
                 continue;
             };
             break;
         }
+        requestStageEnd("speaker_advance", advance_started);
+        const encode_started = requestStageStart();
+        defer requestStageEnd("speaker_encode", encode_started);
         for (regions.items) |region| try self.appendSpeakerWorkSpan(state, region, work);
         const encoded = try analyzer.encode(self.allocator);
         self.allocator.free(state.analysis);
@@ -56557,6 +57113,8 @@ const MediaOutputExecution = struct {
     fn checkpointSpeakers(raw: *anyopaque, durable: bool) void {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
         const provider = self.speaker_provider orelse return;
+        const started = requestStageStart();
+        defer if (durable) requestStageEnd("speaker_checkpoint_durable", started) else requestStageEnd("speaker_checkpoint", started);
         for (self.speaker_states, 0..) |maybe_state, i| if (maybe_state) |state| {
             if (!self.leader(i) or !state.valid or !state.cacheable or state.next_window == 0) continue;
             const snapshot = state.snapshot(provider.sample_rate);
@@ -62666,12 +63224,11 @@ test "model selection split reader ignores unlisted ONNX graphs" {
     var reader = try @import("../readers/vision_reader.zig").LoadedVisionReader.loadFromDirWithControl(a, root, &manager.session_manager, &manager, selected.bind(InferenceExecutionControl{ .io = io, .native_call_policy = .in_process }));
     defer reader.deinit();
     try std.testing.expect(reader.owns_sessions);
-    const invalid = try a.dupe(u8, listed);
-    defer a.free(invalid);
-    const hash_at = std.mem.indexOf(u8, invalid, &hex).?;
-    @memset(invalid[hash_at..][0..64], '0');
-    try tmp.dir.writeFile(io, .{ .sub_path = ".antfly-download-complete.json", .data = invalid });
-    try std.testing.expectError(error.ChecksumMismatch, @import("../pipelines/encoder_decoder.zig").findEncoderDecoderPaths(a, root));
+    // Metadata-only authentication trusts a correctly sized file regardless
+    // of its declared digest; shrink the encoder graph so a size change is
+    // still caught here.
+    try tmp.dir.writeFile(io, .{ .sub_path = "encoder_model.onnx", .data = bytes[0 .. bytes.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, @import("../pipelines/encoder_decoder.zig").findEncoderDecoderPaths(a, root));
 }
 
 test "model selection VAD cache bounds residency and streaming retains retired generations" {

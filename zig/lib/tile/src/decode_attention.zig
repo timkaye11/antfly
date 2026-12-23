@@ -75,6 +75,19 @@ const fmt = std.fmt.comptimePrint;
 
 pub const Storage = enum { f32, f16 };
 
+/// The softmax order of a decode attention kernel.
+///
+/// - `chunked`: the schedule above, a chunk's scores before its softmax.
+/// - `online_per_key`: one key at a time through a running softmax, with
+///   relative-position bias, sinks, an output gate, page ranges and BF16 or
+///   4-bit planes (`decode_attention_online.zig`).
+///
+/// The two round differently, so a kernel keeps the order it was
+/// qualified with.
+pub const Order = enum { chunked, online_per_key };
+
+pub const online = @import("decode_attention_online.zig");
+
 pub const DecodeAttention = struct {
     name: []const u8,
     key: Storage = .f16,
@@ -638,6 +651,12 @@ pub fn render(comptime desc: DecodeAttention, comptime lang: Lang) []const u8 {
 /// descriptions), for splicing into a backend's kernel sources.
 pub fn renderEntries(comptime desc: DecodeAttention, comptime lang: Lang) []const u8 {
     return renderParts(desc, lang, "// native-program:entry " ++ desc.name ++ "_partial\n" ++ renderHelpers(lang), "// native-program:entry " ++ desc.name ++ "_combine\n");
+}
+
+/// `renderEntries` for another storage of the schedule in a source that
+/// already holds the helpers: the two kernels only.
+pub fn renderEntriesSharingHelpers(comptime desc: DecodeAttention, comptime lang: Lang) []const u8 {
+    return renderParts(desc, lang, "// native-program:entry " ++ desc.name ++ "_partial\n", "// native-program:entry " ++ desc.name ++ "_combine\n");
 }
 
 fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime before_partial: []const u8, comptime before_combine: []const u8) []const u8 {

@@ -598,8 +598,7 @@ under one key agree, the frame keeps its own executable. From then on
 - it launches the executable.
 
 The plan then does its bookkeeping as if every node had run.
-`Stats.relaunched` counts these segments, and
-`ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off. An allocation
+`Stats.relaunched` counts these segments. An allocation
 outside the arena, a result header that is not plain, or a free of a tensor
 outside the arena leaves the frame unrelaunchable. The arena reuses places,
 so the log tells an input's free apart from a later free of the same address
@@ -620,11 +619,19 @@ recording differs from the last step's in every call that uses them. A
 decode step's forward begins with `beginStep(key, position, length)`.
 Three plan-side mechanisms make its frame relaunchable:
 
-- **Guided slots.** The recorded guide notes, for each call, which plain
-  scalars held which dynamic input (`CallRecord.slots`, plan format 2).
-  A later forward takes the slots from the guide rather than from any
-  equal value, so a constant that happens to equal the position is not
-  mistaken for it.
+- **Declared operands.** An entry names the integer operands that take a
+  step's values (`traits.stepOperands`): a request field by name, a vtable
+  parameter by index (`#7` is `rope`'s position offset). Only a declared
+  operand can bind to a dynamic input; every other scalar is hashed by
+  value, so a layer index or a head count that equals the position stays a
+  constant. An entry whose per-step operand is not declared records again
+  at every step. `ANTFLY_INFERENCE_PLAN_STEP_MATCH=any` binds any equal
+  scalar and logs each undeclared pair once (`plan: undeclared step
+  operand: op=... operand=...`), which is how a new entry's operands are
+  found.
+- **Guided slots.** The recorded guide notes, for each call, which
+  operands held which dynamic input (`CallRecord.slots`, plan format 2).
+  A later forward takes the slots from the guide.
 - **Step entries.** A backend lists the entries it runs from device-held
   step values (`PlanSegmentRegion.step_ops`). A segment whose only calls
   that take the step's values are such entries stays relaunchable; its
@@ -837,9 +844,12 @@ Decisions by region:
 | `commands`, `plan_segment` | Frame control; the plan executor owns it. |
 | `token_selection.encodeLogitsStats`, `sequence_projection.prepareCrossKv`, `window_attention`, `action_scoring`, `audio_attention` | Plan-representable signatures; candidates for the same promotion as their models move onto plans. |
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
-  run through `plan.runDetached`. The encoder output is detached back to the
-  request's own backend (`PlanCompute.detach`), so the resident handoff to
-  projection sessions is unchanged.
+  can run through `plan.runDetached`, but none does by default:
+  `plan_safe_architectures` in `architecture_session.zig` is empty, so an
+  encoder is planned only when `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` or
+  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` names it. The encoder output is
+  detached back to the request's own backend (`PlanCompute.detach`), so the
+  resident handoff to projection sessions is unchanged.
 - `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts, and
   the entry a fallback could not represent.
 
@@ -866,10 +876,10 @@ Metal, and Whisper tiny transcribes identically.
 
 A decode step is one keyed forward per step width, with the KV length as an
 input (`PlanCompute.beginDynamic`). The cache position and live length are
-dynamic scalars: an operand equal to one enters call signatures as its
-slot, and host slices (token and position ids) by length. So a step
-follows the plan an earlier step recorded, and a step where an unrelated
-operand equals a dynamic value only runs unguided.
+dynamic scalars: a declared step operand equal to one enters call
+signatures as its slot (see "Relaunching a decode step"), and host slices
+(token and position ids) by length. So a step follows the plan an earlier
+step recorded.
 
 Token and position ids are uploaded as an i32 tensor and gathered with
 `embeddingLookupTensor` where the backend has it. The upload runs ahead of
@@ -882,13 +892,226 @@ with the same transcript.
 |---|---|---|
 | TransNet V2 (`native_transnetv2.zig`) | one per window length; weights adopted from the backend | `ANTFLY_INFERENCE_PLAN`, `ModelOptions.plan` |
 | Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`, `web/diarization_api.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
-| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
+| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND`, `ANTFLY_PARAKEET_ENCODE_AHEAD` |
 
 The device front end exists only when plans are on. It then defaults on for
 Metal, CUDA and WebGPU and off for the native CPU backend, where the host
 front end is faster. If the device front end fails, the forward falls back
 to host features with a warning. Parakeet plans are off when section
 profiling is on.
+
+On Metal a guided Parakeet encoder forward is one segment. Three things
+ended it before, each with a switch that restores the old calls:
+
+- The relative-position scores returned a struct with an optional mass
+  tensor, which a plan cannot defer. `relativeScoreProbabilitiesF32` returns
+  the probabilities alone (`ANTFLY_RELATIVE_SCORE_PROBABILITIES=0`).
+- `relu` on the subsampling stage's four-dimensional images read them back
+  to the host. The stage applies it to a `[channels, height * width]` view
+  (`ANTFLY_PARAKEET_FLAT_RELU=0`).
+- The two 1x1 convolutions ran in the general convolution kernel, one
+  thread per output. Where the backend trait `pointwise_conv_as_linear` is
+  set they are a linear over `[height * width, channels]` rows
+  (`ANTFLY_PARAKEET_POINTWISE_LINEAR=0`).
+
+A plan is recorded per window length, and served windows are cut at pauses,
+so most requests record one. `ensureDeviceResident` answers by where a
+tensor lives, which a plan never predicts: a recording forward asked the
+backend at each of some 345 calls and ended a segment every time. The
+encoder now calls `residentInput`, which always answers a tensor (the
+resident copy, or a second handle to the same one) and is recorded like any
+other operator. A recording forward is then a handful of segments, about
+the cost of a guided one (`ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0`).
+
+Decoding runs on a host backend, so a chunk's decode overlaps the next
+chunk's encoder forward: `transcribePcmWithOptions` starts the decode on a
+second thread and encodes the following chunk meanwhile. Across calls the
+caller names the next window (`TranscribeOptions.next`, set from
+`long_transcription`'s `expectNext` through the session's optional
+`next_pcm` and `ahead_owner` inputs); the forward waits on the model for
+the call that carries the same owner and the same samples. A second caller
+does not replace a waiting forward younger than two seconds, so interleaved
+requests fall back to encoding in turn instead of discarding each other's
+work. Tokens are unchanged: the same forward and the same decode run, in a
+different order. `ANTFLY_PARAKEET_ENCODE_AHEAD=0` runs them in turn.
+
+The server's diarization session (`execution/nemotron3_diarization_session.zig`)
+calls the model's `embed` and `stepLogits`, so served diarization takes the
+same plans, with host features. Its requests are shaped `[1, rows, width]`:
+admission reads the leading dimension as a batch.
+
+On Metal the diarizer declares `MetalPolicy.f32_tensor_attention` and
+`dense_conv1d` and runs on F32 Metal 4 TensorOps tiles:
+
+- An F32 linear of 16 rows or more whose output width is a multiple of 64
+  takes the 16x64 `matmul2d` tile inside the open compute encoder
+  (`ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` returns it to the vendor
+  product). This applies to every Metal model with F32 linear slots, not
+  only the diarizer.
+- The plan rules `linear + geluExact -> linearGeluExact` and
+  `linear + add -> linearResidual` fold the consumer into the tile's store.
+  The rule needs the projection as the add's first operand, so the
+  architecture writes its residual adds that way. A backend without the
+  fused entry runs the two ops. `ANTFLY_METAL_DISABLE_F32_AFFINE_EPILOGUES=1`
+  keeps the tile and runs the consumer as its own kernel.
+- Unmasked attention at head width 64 takes
+  `antfly_sdpa_f32_hd64_online_tensor_rows` at every step length
+  (`ANTFLY_METAL_DISABLE_SDPA_F32_TENSOR_ROWS=1` restores the earlier
+  split: one query row per threadgroup up to 256 rows and the F32
+  query-tile kernel above, where `ANTFLY_DIARIZATION_TILE_ATTENTION=0` still
+  selects the one-row kernel).
+- A stride-1 `conv1d` is unfolded and runs through the same linear
+  (`ANTFLY_METAL_DISABLE_DENSE_CONV1D=1` keeps the direct kernel).
+
+The row attention sums its online softmax in another order than the one-row
+kernel and the unfolded convolution associates as the dense schedule does,
+so probabilities move in the last bits; the served spans of the 10 s, 60 s
+and 180 s recordings are byte-identical with every switch on or off. The
+linear tile and its epilogues return the vendor product's bits at these
+shapes.
+
+Host log-mel features for served analysis use a transform with per-stage
+twiddle and bit-reversal tables built by the same recurrence as the loop it
+replaces (identical bits), and split a range across up to 8 workers
+(`ANTFLY_LOG_MEL_THREADS`, 128 frames per worker at least). Parakeet's host
+features take the same code. `ANTFLY_DIARIZATION_STAGE_TRACE=1` prints one
+line per `embed` and `stepLogits` with its start and length; the gaps
+between lines are the host's share of a served recording.
+
+A short step is sensitive to the GPU's performance state. On an M4 Max a
+125-row step takes 5.4 ms of GPU time when it follows the previous one
+directly and 10.3 ms when the device idled 20 ms first; a 380-row step
+12.3 ms against 15 to 18 ms; a 684-row step 21.7 ms either way. The slow
+state starts between 10 and 20 ms of idle and lasts the whole frame. Tiny
+command buffers during the gap do not count as load: a chain of small
+dispatches held across the gap made the following frame slower, so there is
+no warm-hold, and the lever is to keep host work between frames short.
+`ANTFLY_PLAN_BENCH_FRAMES` and `ANTFLY_PLAN_BENCH_GAP_MS` on the opt-in
+plan speed test reproduce both states.
+
+The slow state also outlasts short frames. Ten-second recordings served one
+after another from a freshly loaded model (one 125-row step each, about 6 ms
+of GPU work in a 10 ms request) stay in it for about seven requests, 11.4 ms
+of GPU time per request, and reach 6.1 ms over the next four. Longer
+recordings leave it inside their first request. A request that arrives
+after idle therefore pays the slow state whatever the host does, and a
+measurement of short requests needs more than a few warm-up requests to see
+the steady state.
+
+The host's share of a served request was as large as the device's wait in
+places, so four host costs are gone:
+
+- **Request body.** `std.json` scans a string a byte at a time, and the
+  base64 audio of a 180 s recording took about 17 ms to scan. `chunkText`
+  lifts the first string literal of 64 KiB or more made only of standard
+  base64 characters (`A-Z a-z 0-9 + / =`) out of the body, parses the rest
+  with a nonce token in its place and puts the slice back as the media
+  input's `data` (`LiftedJsonString`). A literal with any other byte stays
+  with the JSON scanner. A token that lands anywhere else, or any parse
+  failure, falls back to parsing the whole body, so the same requests are
+  accepted and a rejected one gets the whole-body parse's error.
+  `ANTFLY_DISABLE_REQUEST_STRING_LIFT=1` always parses the whole body.
+- **Checkpoints.** Every second analysis window published a checkpoint to
+  the memory cache and wrote it to disk (two hashes, a write and an fsync:
+  about 12 ms over a 180 s recording). The memory publication is unchanged.
+  The disk copy bounds the work a crash loses, so it is written at most once
+  per `ANTFLY_SPEAKER_CHECKPOINT_INTERVAL_MS` of wall time (default 250; 0
+  writes at every boundary) and always at the end of the analysis.
+- **Uploads.** A host input over 64 KiB goes to a private buffer through a
+  blit, which used to be committed and waited for on its own: the features
+  of every advance and the embeddings of every step. A runtime can opt in
+  (`MetalCompute.setUnwaitedUploads`, set by the diarizer only) to commit a
+  copy of up to 4 MiB outside a frame without a wait; the queue runs it
+  before the frame that reads it. The runtime keeps the copy's command
+  buffer until a later wait has seen its status: a failed copy fails the
+  wait of the next frame, the next host read or the next command buffer
+  taken outside a frame, whichever comes first.
+  `ANTFLY_METAL_DISABLE_UNWAITED_UPLOAD=1` restores the wait.
+- **Device wake.** After a few milliseconds of idle the device starts a
+  command buffer about half a millisecond after its commit. The analyzer's
+  backend has a `wake` hook (`ComputeBackend.decoderRuntimeWake`: one
+  16-byte fill, committed without a wait) that it calls before computing the
+  features of an analysis's first advance, so the device wakes during that
+  host work. Later advances do not call it: the device is still awake, and
+  the extra command buffer then cost more than it saved.
+  `ANTFLY_METAL_DISABLE_DEVICE_WAKE=1` makes it a no-op.
+
+`ANTFLY_REQUEST_STAGE_TRACE=1` prints one `request_stage:` line for the
+body parse, the input decode and each speaker read, advance, state encode
+and checkpoint of a chunk request. What is left on the host of a 10 s
+request (about 3.5 ms beside 6.2 ms of device time) is model resolution
+(about 1 ms: path canonicalization and manifest reads repeated per request),
+the log-mel features (0.8 ms, of which half is starting and joining its
+workers), the final checkpoint write (0.5 ms) and the HTTP exchange.
+
+Served medians on an M4 Max (ReleaseFast, warm server, requests back to
+back, PyTorch MPS in-process as the reference, milliseconds):
+
+| Input | Antfly | PyTorch MPS | All switches off |
+| --- | --- | --- | --- |
+| GLiNER2.5 sentence | 6.3 to 6.4 | 9.1 to 9.9 | 11.1 |
+| GLiNER2.5 paragraph | 9.4 | 12.4 to 13.0 | 14.6 |
+| GLiNER2.5 passage | 41.6 | 51.4 to 52.0 | 48.6 |
+| Diarizer 10 s | 9.8 to 9.9 | 10.4 to 10.5 | 15.5 |
+| Diarizer 60 s | 62.4 to 62.8 | 66.1 to 66.4 | 90.0 |
+| Diarizer 180 s | 181.3 to 182.6 | 194.6 to 196.0 | 272.6 |
+
+The 10 s row is the steady state after 20 warm-up requests on both sides.
+After 3, a freshly loaded model is still in the slow device state for part
+of the ten timed requests and their median lands between 9.9 and 13.2 ms
+against PyTorch's 10.1; the GLiNER sentence row showed the same state in one
+run of five (9.2 ms). With 100 ms of idle before every request both runtimes
+run in the slow state throughout: 31 against 34 ms for the 10 s recording,
+92 against 105 for 60 s, 219 against 239 for 180 s, 26 against 38 for the
+sentence, 32 against 38 for the paragraph and 76 against 74 for the passage.
+
+### GLiNER2.5 boundary requests on Metal
+
+The boundary path does not record plans; it encodes its own scoped command
+stream (`architectures/gliner/boundary_device_math.zig`). Four changes
+remove device idle time inside a request:
+
+- **Streamed segments.** A segment used to end every 64 dispatches with a
+  submit and a wait, so the device idled while the host encoded the next
+  one. A Metal context now keeps one scope for up to 1,024 dispatches and
+  commits its command stream every 4 without waiting
+  (`ANTFLY_METAL_GLINER_BOUNDARY_STREAM_PERIOD`); the head adopts the
+  encoder's open segment (`createAfter`, `adoptSegment`), and the request
+  waits only where it reads results. A short period keeps the device fed
+  when the host falls behind: a Debug passage request took 82 ms at a
+  period of 16 and 62 ms at 4, with 1 to 4 the same.
+  `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STREAMED_SEGMENTS=1` restores
+  fenced segments.
+- **Staged downloads.** The tensors read after a segment are copied to
+  mapped storage inside its frame, so one wait serves them
+  (`ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS=1` gives each
+  download its own command buffer).
+- **Product tile.** `dot_general` of F32 operands against a row-major
+  `[n, k]` right operand used `MPSMatrixMultiplication`, which closes the
+  planned compute encoder for each product: 46 products in a sentence
+  request. From 16 rows and for `n` a multiple of 64 the product now takes
+  the bias-free 16x64 TensorOps tile (`antfly_f32_product_tile16x64`) in
+  the open encoder. The tile returned the vendor product's bits for every
+  measured contraction up to 2048; at 3072 the vendor product sums in
+  another order and values differ by about 1e-5 on unit-scale operands, and
+  below 16 rows it differs at every width. The entry therefore keeps the
+  vendor product below 16 rows and past a contraction of 2048, and the F32
+  linear tile has the same 2048 bound. The GLiNER fused FFN is the one
+  caller that takes the tile for its 3072-wide down projection.
+  `ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE=1` restores the vendor product.
+
+- **Workspace recycling.** Products live in a scope workspace sized for two
+  encoder layers, and a full workspace drained the scope: a submit and a
+  wait every two layers, with the device idle while the host resumed. A
+  streamed scope whose pending device bytes are within 64 MiB now rewinds
+  the workspace cursor instead (`recycle_workspace_pending_bytes`): the
+  earlier products' readers are already encoded and run before anything
+  encoded later overwrites them.
+  `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_WORKSPACE_RECYCLE=1` restores the
+  drain.
+
+Served entities, spans and scores of the sentence, paragraph and passage
+inputs are byte-identical with each switch on or off.
 
 On the native CPU backend the Nemotron 3 embedding and step forwards for 96
 feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a
@@ -904,6 +1127,22 @@ second is guided. Six test forwards over two keys run in 13 segments.
 resident envelope on machines with at least 32 GiB (16 GiB budget, every
 expert mapped, the streamed envelope's 512 MB KV reservation; requests admit
 their own KV on top, so a larger reservation refused ~3k-token prompts).
+That default also needs the room now: the resident lane keeps every expert
+page resident, so the 16 GiB is real memory, and live admission adds its
+node headroom to it (9 GiB on a 36 GiB Mac, so 70% of memory free; at 69%
+the capacity is 17,008 MB against 17,180 asked and the load was refused
+where the 2 GiB streamed envelope loads). The first request that names
+neither a budget nor a placement samples the host once
+(`metalA4bResidentDefault`, with `liveHostAdmissionCapacity`, the same
+arithmetic as the live check, so file cache counts exactly as it does for
+admission) and the process keeps the answer: resident when admission would
+take the envelope, otherwise the streamed envelope with a warning that
+names the shortfall. The load plan, the loader and each request resolve
+the envelope separately, which is why the answer is kept rather than
+sampled again. A request that asks for resident placement or a budget is
+not a default and is still refused when it does not fit; the reserve is
+unchanged. `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident
+default whatever the host reports.
 The model's own runtime is marked as having its routed experts resident when
 its provider is created (`antfly_metal_decode_runtime_set_resident_experts`,
 `gpt.Config.resident_experts`), and the kernel properties that pay only with
@@ -1075,6 +1314,30 @@ prefetch kernels, the routed expert kernels, Q6_K against q8_1, the FFN
 kernels that write q8_1, and the quantization compiler's generated
 kernels.
 
+### Descriptions and limits moved on 2026-12-20
+
+- `native_layout.WordCopy` describes the frame word copy (word size, the
+  65,536-byte frame limit, 128 threads) and renders the body of both copy
+  kernels; `quant_matmul.group_tile_rows` and `maxTiles` bound the grouped
+  route tiles on Metal and CUDA; `norm.RowRmsSchedule` holds the row RMS
+  thread schedule. The host code reads them from
+  `generated_kernel_contracts.h`. Shader text and Metal artifacts did not
+  change.
+- The A4B route directory (parallel histogram, first-use order, short-run
+  bypass, half tiles, indirect grids) is generated by
+  `quant_matmul.routeDirectoryMetalSource`; a frozen copy of the former
+  source checks it byte for byte. Its first-use order stays: the A4B
+  down-projection sum depends on it, unlike the Qwen4 combine.
+- EmbeddingGemma 2 image cohorts hold eight images, not four. Per-image
+  time barely moves (5.72 to 5.78 images a second at eight, 5.62 at
+  sixteen, 5.45 alone) because the vision tower dominates; batched and
+  single embeddings agree to cosine 0.99999999999999. Mixed text and media
+  cohorts still hold four. Audio through `/embed` already worked and now
+  has an HTTP test.
+- On CUDA, automatic head_dim-256 paged prefill takes the tile kernel
+  (pending in the next batch): LightOnOCR-3-4B gives the same text at
+  1,074 ms against 1,075.
+
 ## Verification
 
 `zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`,
@@ -1212,8 +1475,7 @@ pipelined step is slow because its token reaches the next step as a device
 id, and the embedding gather then uploads LightOnOCR's host-side table
 (about 600 MB as F32) on every token (`embeddingLookupTensorOp` falls to
 `primGatherOp`). A recurrent model therefore takes unpipelined planned
-steps (`ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE=1` tries pipelining) until
-the table can stay on the device. The step's side weights (conv kernel,
+steps until the table can stay on the device. The step's side weights (conv kernel,
 `A_log`, `dt_bias`, norm) are cached by the model value's identity; read
 back on every step, they would also stall a pipelined frame.
 
@@ -1260,6 +1522,21 @@ grouped heads with a sigmoid gate. `antfly-inference-dev qwen4-ops
 <model dir> <prompt> --backend native|metal` decodes greedily and prints
 the ids and text for comparison with the CUDA session's `chat`.
 
+Prefill runs several rows a step (`--prefill-chunk`, 512 by default): the
+projections, routed experts and gated attention take all rows at once,
+and the per-layer embedding and Gated DeltaNet state advance row by row
+inside the chunk. On a GB10 that takes a 1,025-token prompt from 14.1 to
+50.5 tok/s at 64 rows with the same ids as one row a step; a 904-token
+prompt runs at 24.1, 45.8 and 54.0 tok/s at 1, 64 and 512 rows, ids
+identical. On an M4 Max, 512 rows give 340-363 tok/s, and 408-425 tok/s
+once chunks above 32 rows take the SIMD row norm (one SIMD group a row;
+the scalar kernel scanned each hidden vector twice on one lane). llama.cpp
+prefills the same prompt at 811 tok/s; the remaining device time is the
+grouped expert product (about a third), the Q8_0 matrix product and the
+Gated DeltaNet step. Loading the 20.9 GB
+checkpoint takes about 128 s there, of which 71 s is reading the file and
+53 s the first touch of the mapped pages; the device upload is under 2 s.
+
 On a GB10, native against the CUDA session's uncaptured prefill
 (`ANTFLY_QWEN4_DUMP=1`): per-stage statistics agree to about 1e-3 at
 positions 0 and 4, and within 1-2% in L2 through all 40 layers (CUDA
@@ -1292,6 +1569,1146 @@ about 2,800 ops a step. A planned Qwen4 step
 would also replay its 2,800 ops instead of encoding them, which needs the
 PLE rows gathered on the device (the table is 14 GB, past 32-bit
 offsets).
+
+## Generic routed experts
+
+`moeSelectRoutesTensor` and `moeRoutedExperts` serve any packed Q4_0,
+Q4_K or Q6_K experts on Metal and CUDA. A model-specific schedule stays in
+front only where its contract applies (the resident A4B mapped path on
+Metal, the A4B q8_1 kernels on CUDA). Neither shape is hard-coded, and
+both backends take the same request:
+
+- Selection is the top `k` by router logit, weighted by a softmax over
+  the selected logits. On CUDA, `moe_topk_rows_f32` handles up to 1024
+  experts with a thread-strided pre-reduction, and is bit-identical to the
+  old 128-thread tree at 128 experts. CUDA folds a per-expert scale into
+  the route weights; Metal applies it in the route reduction.
+- Gate, up and down run through `lib/tile` `row_gemv`'s routed form for
+  Q4_0, Q4_K and Q6_K. Route `r` reads input row `r / routes_per_input`
+  (the linear_id ABI's former `reserved` field, which the Q4_0 indexed
+  projection already used), so one dispatch covers every token's routes.
+  Then come the gated activation (SiLU or GELU), down per route, and the
+  per-token weighted route sum (`antfly_moe_slot_reduce` on Metal,
+  `moe_combine_rows_f32` on CUDA).
+- Qwen4 runs through it on both backends with the same tokens as llama.cpp:
+  "The capital of France is **Paris**." (`qwen4-ops --backend
+  metal|cuda`). On CUDA its Q6_K down experts (half the layers) were
+  dequantized to F32 on upload, so the op declined them and the step fell
+  back to one linear per expert at 2.9 tok/s; packed experts now stay
+  quantized and the step decodes at 13.4 tok/s, against the bespoke graph's
+  66, so `chat` and the server keep the graph. Routed K-quant experts take
+  the F32 row GEMV on CUDA: the q8_1 integer dots reach 15.6 tok/s but
+  change the text ("Paris." against "**Paris**."), so they are opt-in
+  (`ANTFLY_INFERENCE_CUDA_ROUTED_KQUANT_Q8_1=1`).
+- Block-scaled experts (NVFP4 and MXFP8, interleaved gate/up) with capped
+  SwiGLU are a variant of the same request (`block_scaled`). The backends
+  run Inkling 2's stages on routes from any selector: on Metal,
+  `RoutedBlockScaledFfn.encodeSelected`; on CUDA, `runFfn` with `selected`
+  routes in place of its own selection. Inkling 2's sessions still call
+  those stages directly with their own adapter-numerics selector.
+- On CUDA the A4B schedule stays in front. With
+  `ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES=0`, a 3000-token prompt prefills in
+  6.8 s against the schedule's 5.0 s, and decode runs at 79.9 tok/s against
+  82.5. Both the prompt ids and the text differ from the schedule's (which
+  matches Metal), because the generic path's F32 row GEMV and F16 tiles do
+  not reproduce the schedule's q8_1 numerics.
+
+## Prefill kernels
+
+On CUDA, the automatic prefill profile chose a prefill kernel only for
+Qwen3-VL and LightOnOCR-3 geometries. Every other model's prompt fell to
+the generic one-query decode kernel over every row (`gqa_decode` counted
+each prefill call). A 3000-token Qwen3 0.6B prompt spent 31.6 of its
+32.6 s there. Any other prefill-eligible request now takes the
+tensor-core MMA tiles (`ANTFLY_INFERENCE_CUDA_GQA_PREFILL_AUTOMATIC_MMA=0`
+restores the decode kernel). The 3000-token prompt now prefills in 5.1 s
+(6.4 s through the F32 tiles), with the same token ids. The continuation
+matches llama.cpp's ("The history of Paris spans over two thousand
+years, from a Celtic settlement on an island in the Seine to a Roman
+town"). The SM121 paired F16 layout keeps its own prefill (A4B, 5.1 s;
+through the MMA tiles it was 6.1 s).
+
+The stage timers attribute a stream's queued work to whichever stage
+synchronizes next, so they charged 4.7 s of that 5.1 s to attention. With
+`CUDA_LAUNCH_BLOCKING=1` the split was FFN 4.3 s, attention 0.6 s, QKV
+0.27 s and the output projection 0.13 s. A prompt-sized Q4_K gate/up pair
+ran the fused per-value pair kernel. It now runs as two `quant_matmul`
+projections, and the prompt prefills in 1.6 s with the same ids: attention
+0.59 s, FFN 0.40 s, QKV 0.27 s, output projection 0.13 s. llama.cpp
+prefills the same 3614 tokens in 0.2 s.
+
+`quant_matmul` also has plane entries that dequantize a Q4_K or Q6_K matrix
+to a transient F16 plane for a cuBLASLt GEMM. A per-kernel profile showed
+most prompt-sized Q4_K projections still ran the tensor-core tiles built
+for encoder shapes, at 2 ms a call. Projections of 256 rows or more now
+take the plane first (`ANTFLY_INFERENCE_CUDA_KQUANT_PLANE_MIN_ROWS=<rows>`,
+0 turns it off; planes above 64 MiB, or ones the device cannot hold, keep
+the quantized kernels).
+
+Attention had the same shape problem: the paged F16 prefill kernel used
+16-row tiles, about 10 ms a layer. `lib/tile` now describes causal paged
+tiles of 128 query-head rows by 64 keys, where the heads of a group share
+the staged keys and values and the queries, softmax state and output stay
+in registers (`paged_causal_prefill_f16_m128n64`,
+`ANTFLY_INFERENCE_CUDA_PAGED_CAUSAL_TILES=0` restores the 16-row kernel).
+A layer takes about 0.5 ms. With both, the prompt prefills in 0.62 s with
+the same ids; without the plane it is 0.98 s and without the tiles 1.09 s.
+At head dimension 256 the image holds a 64-row entry with queries in shared
+memory. It matches the existing 64-row paged prefill image but is slower
+(1.28 against 1.05 ms at 2100 rows), so that image keeps the shape.
+
+On CUDA, A4B's qualified 16 GiB envelope held the resident weights (15.4
+GB, dense included) and a 1 GiB KV cache, about 2200 tokens, so a
+3600-token prompt failed with `MemoryBudgetExceeded`. A request without a
+memory or KV budget now keeps the envelope's non-KV part and grows only the
+cache, up to 8 GiB, where the device has room beyond it and 4 GiB of
+headroom (`deviceSizedCudaA4bRequest`). Giving the KV everything the expert
+set leaves had starved the dense weights.
+
+The A4B command-line flags are gone. The envelope and loader knobs are
+qualification settings read from the environment (`ANTFLY_A4B_RESIDENCY`,
+`ANTFLY_A4B_MEMORY_BUDGET_MB`, `ANTFLY_A4B_KV_BUDGET_MB`,
+`ANTFLY_A4B_SCRATCH_RESERVE_MB`, `ANTFLY_A4B_LOAD_STRATEGY`,
+`ANTFLY_A4B_LOAD_WORKERS`, `ANTFLY_A4B_LOAD_STAGING_MB`,
+`ANTFLY_A4B_PREPARED_PACK`, `ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD`, and the
+debugging split `ANTFLY_A4B_PIPELINE_STAGE`). The Metal long-prefill lane
+runs wherever it qualifies (eager or unset `--mode`, raw prompt, resident
+placement, which is the default on a 32 GB Mac) instead of behind
+`--a4b-metal-long-prefill`.
+Mapping the generic `--backend-budget-mb` and `--kv-budget-mb` onto the A4B
+envelope is still to do: a non-null A4B request makes a non-A4B model fail
+to load, so the CLI must know the model first.
+
+The resident expert schedule's features are named properties instead of
+ENABLE/DISABLE environment pairs. A property is on for the runtime that holds
+every expert (`resident_experts.featureFor` in Zig,
+`ANTFLY_METAL_A4B_SCHEDULE` in the Metal runtime), and
+`ANTFLY_A4B_SCHEDULE_OFF=name,name` turns named properties off for bisecting:
+`shared_ffn_fusion`, `shared_ffn_nr4_nsg2`, `concurrent_hazard`,
+`parallel_rms_norm`, `parallel_ffn_norms`, `parallel_ffn_post_fusion`,
+`resident_mapped_moe`, `fused_gate_up`, `model_buffer`, `lm_head_nbodd`,
+`lm_head_nr4_nsg1`, `argmax_tg`, `batch_resident_experts`, `specialized_id`,
+`route_select_tg`, `route_select_register`, `decode_gqa_split`,
+`decode_gqa_split_frame_scratch`, `flash_prefill_hd256`, `prefill_rms_ordered`,
+`expert_run_matmul`, `norm_weight_cache` and the frame and fusion properties
+in `gpt.zig`. The opt-ins that never became defaults are gone: the
+unretained command buffer, the NQ8 projections, the alternative LM-head row
+counts, the second register route selector, the route-map fold, the SIMD
+prefill RMS (it changed tokens) and the DAG scheduler. Their kernels still
+compile; removing them renumbers the pipeline catalog and regenerates the
+Metal artifacts, which is the next step. `ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH`
+(the resident schedule on a runtime that does not hold every expert, which
+the pipeline lane uses) and debug timing remain.
+
+### Metal
+
+- A scheduled step whose items are all prefill runs as one command frame
+  (`decoder_step_executor.Executor.forward`), on backends whose traits
+  report command frames; scopes opened inside it join the frame instead of
+  submitting their own. `ANTFLY_METAL_PREFILL_FRAME=0` restores a command
+  buffer per scope and `ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY=1` prints wall
+  time, GPU busy time and the command buffer count. On an M4 Max with the
+  same output in every pair:
+
+  | Model, prompt | Unframed | Framed |
+  | --- | --- | --- |
+  | Qwen3-0.6B, 3,000 tokens | 1,958–1,980 ms | 1,508–1,520 ms |
+  | Qwen3-0.6B, short | 411 ms | 296 ms |
+  | Gemma 4 E2B, long | 594 ms | 591–594 ms |
+  | Gemma 4 E2B, short | 206 ms | 144 ms |
+  | Gemma 4 A4B, long | 5,882–5,885 ms | 5,876–5,879 ms |
+
+  The Qwen3 long prompt went from 1,156 command buffers to 59 with the
+  same GPU busy time (about 1,267 ms), so the gain is idle gaps between
+  buffers. A4B already framed its own prefill. llama.cpp takes 416 ms on
+  the Qwen3 prompt; what remained was kernel time, 41% of it in the Q6_K
+  matrix kernel staging F32 tiles.
+- The dense Q6_K high-row matrix kernel stages half tiles, as the Q4_K one
+  does (`quant_matmul`'s `antfly_qmm_q6_k`): 581 to 110 ms on that prompt.
+  Only Qwen3 dispatches it. Qwen3 prefill also asks for the SIMD-group row
+  RMS norm (`norm.RowRmsSchedule`) for the length of the prefill call; it
+  had run the scalar row kernel, 461 us a call against 41. Frame GPU time
+  on the 3,000-token prompt fell from 1,414 to 848 ms with the same ids on
+  long and short prompts and decode speed unchanged. Of what remains, in
+  an alternating same-session run on a quiet M4 Max, prefill attention is
+  250 ms (56 calls), the Q4_K matrix kernel 114 ms and the Q6_K one 45 ms.
+  An earlier session put attention at 366 ms; the kernel source and its
+  dispatch count were the same, so that figure is not a property of the
+  code. The Q4_K kernel already has llama.cpp's shape (half tiles, F32
+  accumulators). The attention kernel loads K/V from device memory in each
+  of its four SIMD groups where llama.cpp stages a chunk once in
+  threadgroup memory; staging it that way here measured 368 to 376 ms,
+  about 48% slower, and was not taken.
+- The grouped route layout writes an indirect dispatch grid, so the
+  product kernel launches the tiles the layout built and not the worst
+  case: 179 of 320 on a 512-row Qwen4 chunk. Qwen4 prefill gained 1 to 5%
+  in four alternating pairs with the same ids on Qwen4 and A4B. Those
+  tiles are 36% full (26 routes an expert in 64-row tiles).
+- `ANTFLY_METAL_TRACE_ENCODER_TIMING_WINDOW_FRAMES=N` prints the per-kernel
+  timing table every N frames and clears it, for servers, which never reach
+  the exit-time report.
+- Causal flash prefill for head_dim 64 and 128
+  (`attention.prefill_sg8`). Each simdgroup owns eight query rows and
+  walks 32-key chunks with no threadgroup barrier; the four simdgroups of
+  a threadgroup share K/V through the cache. It accepts contiguous or
+  8-aligned paged F16 K/V. On a Qwen3 12k prompt, attention fell from
+  8.2 s to 6.4 s with the same tokens. Standalone, it runs at 8.5 TFLOPS
+  on the laptop and 4.2 on the shared M4 Max.
+- The Q4_K/Q6_K matrix kernels for many rows use 32x32 simdgroup tiles
+  with half staging. out_proj at 14.4k fell from 454 to 286 ms, with the
+  same tokens.
+- Resident A4B prefill, with the same tokens:
+  - local-layer hd256 flash prefill is on by default (it was opt-in, so
+    sliding layers ran the decode kernel over whole chunks, 59% of the GPU
+    time);
+  - 896-row chunks;
+  - grouped device routes at any prompt length.
+
+  A 3000-token prompt prefilled in 6.4 s warm on that path, down from
+  13 s; llama.cpp takes 2.3 s. The long-prefill lane now also runs when
+  `--mode` is unset, which takes the same prompt from 5.3 to 4.3 s and a
+  2,460-token prose prompt from 4.3 to 3.6 s on a quiet M4 Max, with the
+  same ids and decode at 84 against 80 tok/s. Its fused split-head KV write
+  (`ANTFLY_METAL_PREFILL_SPLIT_HEADS_PAGES`) is off by default: on a prompt
+  of three or more 896-row chunks it gave a different continuation from the
+  separate head transforms, which match llama.cpp, and it measured no
+  faster. The cause is not found.
+  Image TTFT fell from 1.92 s to 1.52 s (llama.cpp 0.76 s). Of that, the
+  27-layer vision tower took about 1.0 s warm. It now takes 0.43 s and a
+  270-token image prompt reaches its first token in 682 ms against 777 for
+  `llama-server` (291 prompt tokens on both, warm servers, M4 Max, the same
+  ids as before on E2B and A4B image, audio and text prompts). Four changes,
+  each with its switch and its measured cost when turned off alone:
+  the model-owned GGUF projector binds the tower's BF16 matrices in place
+  under one source identity each, so the provider keeps their prepared
+  linear slots between requests instead of copying 1.2 GB and preparing 190
+  slots per image (`ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS=0`,
+  841 ms; each slot holds a device snapshot made on the first image
+  request, the model's load lease is charged the projector's bytes for
+  them and media requests charge no device weights); the 1152- and 4304-wide projections take the 32x64 tensor-op
+  tile (`ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES=1`, 929 ms); the
+  head-dimension-72 attention runs as `attention.sdpa_f32_tensor`, 16 query
+  rows by 96 keys on three SIMD groups with `matmul2d` products over rows
+  read in place, 3.7 ms a layer against 7.6
+  (`ANTFLY_METAL_DISABLE_SDPA_TENSOR=1`, 789 ms); and the patch embedding,
+  a convolution whose stride is its kernel, is one dense product over patch
+  rows (`ANTFLY_GEMMA4_PATCH_EMBED_CONV=1`, 694 ms, and 231 against 227 ms
+  on E2B). With all four off the prompt takes 1,188 ms. The request is now
+  GPU-bound: 679 ms busy and 27 ms idle of a 707 ms span, of which prefill
+  is 300 ms.
+- E2B requests with media take the prepared whole-model runtime, as E4B's
+  and A4B's do. Decode after an image or audio clip is 138 tok/s against
+  140 for text (it had been 111 to 128), with the same ids. E2B audio
+  prefill is still 98 ms against llama.cpp's 50 ms: a 40-row prompt whose
+  cost is mostly per-frame overhead.
+
+Measured gaps that remain (M4 Max and GB10, warm):
+
+| Model, work | Ours | llama.cpp |
+|---|---|---|
+| Qwen3 0.6B Q4_K_M, Metal prefill 3.6k / 14.4k | 2.1 s / 11.0 s | 0.60 s / 4.2 s |
+| Qwen3 0.6B Q4_K_M, CUDA decode | 205 tok/s | 350 tok/s |
+| Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 0.62 s | 0.2 s |
+| A4B, Metal prefill 3k | 4.3 s | 2.3 s |
+| Qwen4, Metal decode | 46 tok/s | 68 tok/s |
+
+On Metal, the Qwen3 prefill gap is the flash attention kernel. Stage
+timers on an M4 Max, 3,617 and 14,417 tokens: attention (`prefill_sg8`,
+head dim 128) 549 and 6,693 ms, FFN 493 and 1,950, QKV 264 and 1,042,
+norms, RoPE and the output projection under 200 and 750 together, and
+about 600 ms at either length that no stage timer covers (a 9-token prompt
+also prefills in 160 to 220 ms). Attention grows 12x for 4x the tokens,
+where llama.cpp's whole prompt evaluation grows 7x, so the next step is a
+wider-tile description beside `prefill_sg8`, as `paged_causal_prefill_f16`
+was on CUDA. Prefill runs in chunks of about 1,800 rows whatever
+`--prefill-chunk-size` asks for.
+
+Measured again on 2026-12-21 (M4 Max, prompts of 2,990 Gemma tokens and
+3,616 Qwen3 tokens, greedy, same token ids before and after on long and
+short prompts):
+
+| Model | Prefill before | After | llama.cpp |
+| --- | --- | --- | --- |
+| Qwen3-0.6B Q4_K_M | 1,147–1,180 ms | 629–630 ms | 534 ms |
+| Gemma 4 E2B | 551–557 ms | 445–450 ms | 415 ms |
+| Gemma 4 E4B | 1,721–1,748 ms | 1,472–1,488 ms | 1,430 ms |
+| Gemma 4 A4B | 4,280–4,299 ms | 3,665–3,999 ms | 2,269–2,312 ms |
+
+A4B wall time moved with memory pressure from other work on the host;
+its prefill GPU time went from 3,990 to 3,255 ms. These are one-shot
+`generate` runs, which pay the one-time weight preparation; the llama.cpp column is `llama-bench` prompt processing.
+Through both servers' chat endpoints with one output token, the E2B
+prompt takes 385 ms against 436 for `llama-server` and the E4B prompt
+1,285 against 1,467; at 15, 53, 191 and 805 prompt tokens both models
+are level with it or ahead, as is decode (E2B 135 tok/s against 128, E4B
+79.5 against 80.0).
+
+- A prefill that runs alone asks the LM head for the last row only
+  (`ANTFLY_METAL_PREFILL_LAST_ROW_HEAD=0` restores every row), and paged
+  slot attention with several query rows joins the active frame instead
+  of submitting per layer. Qwen3: 1,147 to 819 ms.
+- The SIMD-group prefill attention kernels (`prefill_sg8` and the
+  split-head-dim one) take their K/V row strides as function constants,
+  load four tiles ahead of the multiply-accumulates and unroll the tile
+  loops; the accumulation order is unchanged. A pipeline is specialized
+  per stride pair, four per runtime, and
+  `ANTFLY_METAL_DISABLE_PREFILL_SG8_STRIDE_CONSTANTS=1` keeps the kernel
+  that reads its parameters. Unrolling without constant strides gains
+  nothing (834 ms against 819 on Qwen3); with them the kernel reaches
+  8.5–8.8 TFLOPS at head_dim 128 against 4.1, where llama.cpp's flash
+  attention op measures 8.8–9.0.
+- The ordered row RMS kernels (`metalSerialRms`, `packedRowRms`) stage a
+  row's values across the 32 lanes of a SIMD group and replay them in
+  index order with `simd_shuffle`, which keeps the serial sum bit for bit:
+  0.286 to 0.051 ms for 2,048 rows of 1,536
+  (`ANTFLY_METAL_DISABLE_STAGED_ROW_RMS=1`). On A4B the packed kernel's
+  612 calls cost 391 ms before and 56 after.
+- The F32 to F16 pack ahead of the tiled projection converts four values
+  per thread.
+
+A4B after these, by kernel (GPU 3,353 ms with a command encoder per
+kernel): the scalar Q4_0 K/V pair `antfly_q4_0_pair_linear` 807 ms in 72
+calls, `antfly_q4_0_linear_mm_sg_aligned` 548, the routed and grouped
+expert projections 546 and 271, split-head-dim attention 222, 570 not
+attributed to a kernel. Sending the K/V pair of a resident chunk through
+`q4_0_f32_dense_pair_32x64`, as the long-prefill lane does for 896- and
+166-row chunks, gives 2,745 ms (GPU 2,310) and is not adopted: it rounds
+the activations to F16, and the greedy ids change on the 2,990-token
+prompt (to the ids `--mode eager` and llama.cpp give) and on a 340-token
+one (to ids neither gives).
+
+The pair keeps its F32 activations and its bits in
+`q4_0_f32_ordered_pair_4x32` (`lib/tile`, `q4_0_ordered_pair.zig`). Fast
+math compiles the one-row scalar loop as two fused chains per 32-value
+block, nibble bytes 0..7 and 8..15, each `sum = fma(nibble, x, sum)` for
+the low then the high nibble of a byte, joined as
+`acc = fma(sum, scale, acc)`. The new kernel writes that out with explicit
+`fma`, is built from the precise library, and gives a SIMD group 32
+outputs of four rows: lane L loads input column L once per block and the
+group replays the columns in index order with `simd_shuffle`. Its outputs
+equal the scalar kernel's byte for byte at 896, 341, 302, 166, 13 and 9
+rows, and a host loop of `@mulAdd` reproduces both (the unit test "Q4_0
+prefill pair keeps its two-chain block order bit for bit"). 896 rows of
+2816 into two 2048-wide outputs take 4.14 ms against 13.27 (5.0 TFLOPS
+against 1.56); the F16-activation matrix pair takes 1.7.
+`ANTFLY_METAL_DISABLE_Q4_ORDERED_PAIR=1` keeps the scalar kernel. The
+identity with the scalar kernel rests on how today's compiler builds that
+loop under fast math; the ordered kernel's own result is fixed by its
+source.
+
+On A4B (ReleaseFast, a second M4 Max, three alternating pairs, the same
+ids on the 2,990-, 340- and 18-token prompts and on E2B):
+
+| Prompt | Scalar pair | Ordered pair | llama.cpp |
+| --- | --- | --- | --- |
+| 2,990 tokens, prefill GPU | 3,283–3,287 ms | 2,523–2,543 ms | |
+| 2,990 tokens, one-shot wall | 3,625–3,628 ms | 2,859–3,037 ms | 2,415 ms (`llama-bench` pp2990) |
+| 340 tokens, prefill GPU | 440–444 ms | 351–355 ms | |
+
+llama.cpp on this machine runs every one of these products, K/V included,
+through its SIMD-group matrix kernel with both operands staged as F16 (its
+tensor-API kernels are off before M5), which is the arithmetic of
+`antfly_q4_0_linear_mm_sg_aligned` and of the pair that was not adopted.
+The F32 K/V pair is what is left of the GPU-time difference: 299 ms in 72
+calls where the F16 matrix pair takes about 120.
+
+The 570 ms the encoder table did not attribute was not GPU work. An
+encoder that never reaches the GPU leaves its sample slots holding an
+earlier frame's timestamps; the frame's span then starts early and every
+interval of that frame is scaled down (one of three 750 ms prefill frames
+reported 370 ms of kernels). A frame now begins at its first sampled
+encoder, and `ANTFLY_METAL_TRACE_ENCODER_TIMING_GAPS=1` adds a
+`<gap before KERNEL>` row per kernel. With both, the three prefill frames
+are fully attributed (2,577 ms traced): `antfly_q4_0_linear_mm_sg_aligned`
+658, routed expert projections 609, grouped 301, ordered pair 299,
+split-head-dim attention 290, aligned tail 76, packed RMS 75, gaps 60.
+
+Through both servers' chat endpoints, warm, one output token (medians of
+five; decode over 128 tokens):
+
+| Prompt tokens | Antfly | `llama-server` |
+| --- | --- | --- |
+| 19 | 98 ms | 67 ms |
+| 57 | 174 ms | 122 ms |
+| 195 | 281 ms | 215 ms |
+| 809 | 811 ms | 873 ms (702–927) |
+| 2,999 | 3,151 ms | 2,594 ms (2,505–2,744) |
+| decode | 102.3–102.7 tok/s | 97.8–106.1 tok/s |
+
+The served 2,999-token prefill spends 2,564–2,570 ms on the GPU in a wall
+time of 3,187–3,288: 620–720 ms of it the GPU is not busy, across 258
+command buffers (173 and 336 ms for the one-shot run). That, not a kernel,
+was the largest part of the long-prompt difference; it is located and
+removed below.
+
+One decode step is GPU-bound at 11.3 ms (CLI, short prompt, 88.7 tok/s
+against `llama-bench` tg128 at 105.4). By kernel, with an encoder each:
+the fused expert gate/up with its activation 3.1 ms (30 calls), 140
+`antfly_q4_0_row_gemv_rows4` projections 3.0, gaps before those
+projections 1.65 (12 us each, where every other kernel's gap is under
+1 us), `antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2` 1.1, decode
+attention 0.55, the Q/K/V head 0.47, the rest 1.5.
+
+Those gaps are not in a served step. `ANTFLY_METAL_TRACE_ENCODER_TIMING_SEQUENCE=1`
+lists a frame's encoders in order, and a planned scope's encoder is now
+timed like the others (it was the one encoder a layer that the trace
+missed, the layer's first norm). With every encoder listed, the idle time
+of a traced step is five pauses of 0.31 to 0.47 ms, one after every 80th
+encoder of the command buffer whatever kernel that is; the earlier table
+spread them over the 140 projections that happened to follow. A traced
+step has 482 encoders and an untraced one has one, so the untraced step
+has no 80th encoder: its frame takes 9.3 to 9.6 ms on the GPU, against
+10.3 to 10.6 with an encoder per kernel and 9.5 to 10.2 of kernels in the
+traced one. The step is its kernels. The fused expert gate/up reads 17.8 MB
+of Q4_0 weights in 85 to 105 us a layer, about 170 to 210 GB/s, and takes
+three tenths of the step; llama.cpp runs the same products for one row
+through its per-expert matrix-vector kernel (`mul_mv_id`, one dispatch
+each for gate, up and down) and keeps its indexed matrix kernel for 32
+rows and more.
+
+**The idle device in a served prefill.** `ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`
+prints, for every command buffer, when the host committed it, when the
+kernel began and finished scheduling it and when the device ran it, on one
+clock. A served 3,003-token prefill was four chunks of thirty layer frames,
+each followed by a wait and a synchronous hidden-state copy: 258 command
+buffers, 725 to 746 ms of them with the device idle. About 617 ms of that
+was inside the kernel scheduling the layer frames (5 ms for each 896-row
+frame, 0.2 ms for a 19-row one): a frame's activation scratch was freed
+when the frame was submitted, the next frame allocated it again, and the
+kernel wired the new pages before the device could start. The other 100 ms
+was the host between frames (the wait, the copy, the next commit). Three
+changes remove it, each a property of the resident A4B schedule that
+`ANTFLY_A4B_SCHEDULE_OFF` can name:
+
+- `frame_scratch_retain`: a runtime with resident experts keeps up to
+  512 MiB of released private scratch between frames, fenced by the command
+  buffer that last used it (350 MB is held after a 3,000-token prompt).
+  `ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB` sets the limit for any runtime.
+- `prefill_stack_frame`: every single-sequence prefill chunk takes the
+  whole stack in one frame, as the raw-prompt 870-, 896- and 166-row chunks
+  already did; a chunk above 896 rows takes proportionally fewer layers a
+  frame. No wait and no copy between layers.
+- `prefill_stream_layers`: the frame commits each layer as soon as it is
+  encoded (`decoderRuntimeStreamFrame`) instead of the stack at the end, so
+  the host's encoding and the kernel's scheduling of thirty layers run
+  under the device's work on the earlier ones.
+
+With all three the same prefill is 130 command buffers with the device idle
+for 18 to 20 ms, and a 19-token one is idle for 7 ms of 77.
+
+A request that arrives a second or more after the last one paid for
+something else: the first command buffer then sat 120 to 175 ms in the
+kernel, because the residency request on the mapped model had lapsed and
+its pages were made resident again. `residency_keep_alive` renews the
+request every 500 ms for 180 s after the process's last command buffer
+(`ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_S`; llama.cpp does the same for its
+residency sets).
+
+Through both servers' chat endpoints again (ReleaseFast, the second M4 Max,
+warm, one output token, medians of five in each of three alternating
+rounds; "off" names all four properties in `ANTFLY_A4B_SCHEDULE_OFF`;
+`llama-server`'s template makes each prompt three tokens longer; the ids on
+the 2,990-, 340- and 18-token prompts, on an image prompt and on E2B are
+the same with the properties on and off):
+
+| Prompt tokens | Antfly | Off | `llama-server` |
+| --- | --- | --- | --- |
+| 19 | 57.6–57.8 ms | 73.9–74.4 ms | 67.2–67.3 ms |
+| 57 | 101.2–101.6 ms | 122.2–122.8 ms | 121.8–122.4 ms |
+| 195 | 223.0–223.3 ms | 257.5–258.5 ms | 215.3 ms |
+| 809 | 673.4–673.8 ms | 772.3–773.9 ms | 682.8–686.1 ms |
+| 2,999 | 2,621–2,625 ms | 3,115–3,126 ms | 2,517–2,677 ms (2,477–2,830) |
+| 19, three seconds after the last request | 95.6–97.2 ms | 241–251 ms | 115–121 ms |
+| decode, 128 tokens | 95.6–98.4 tok/s | 95.7–97.8 tok/s | 93.0–95.5 tok/s |
+
+With one property off at a time (two alternating rounds, the others on):
+
+| Off | 19 | 57 | 195 | 809 | 2,999 | 19 after 3 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| none | 57.7 ms | 101.3 | 223.2 | 672.5 | 2,626 | 96.4 |
+| `prefill_stack_frame` | 70.0–70.7 | 113.7–113.8 | 236.3 | 687.6 | 2,731–2,749 | 212–218 |
+| `prefill_stream_layers` | 57.5–58.0 | 101.1–101.8 | 222.5–223.5 | 673.4–674.3 | 2,660–2,661 | 128.5–129.5 |
+| `frame_scratch_retain` | 57.9–58.0 | 101.7–101.8 | 223.2–223.3 | 675.5–675.9 | 2,635–2,636 | 97.7–98.1 |
+| `residency_keep_alive` | 57.4–57.6 | 101.3–101.5 | 223.0 | 673.4–673.7 | 2,728–2,730 | 204–207 |
+
+The stack frame is most of it. Kept scratch is worth little once the stack
+is one frame (the frame reuses its own releases); it is what a chunk that
+still runs a frame per layer has. The keep-alive shows at 2,999 tokens
+because those requests were spaced by admission retries. The served
+2,999-token prefill is now 2,612 to 2,617 ms of wall with the device busy
+for 2,576 to 2,578 and idle between command buffers for 23 to 27 (130
+buffers); with the four properties off the same build takes 3,109 to 3,114
+with 2,568 to 2,573 busy (258 buffers).
+
+What is left is GPU time. At 195 tokens the prefill frame is 222 ms of
+kernels: `antfly_q4_0_linear_mm_sg_aligned_tail` 56, the routed expert
+projections 75 (`q4_0_f32_routed_projection_32x64` 50, the short pair and
+projection 25), the grouped projection 24, the ordered K/V pair 22, and
+13 in 239 `antfly_apply_rms_norm_rows` calls, which above 32 rows still sum
+each row on one thread (the threadgroup reduce that 32 rows and fewer take
+is a different summation order). At 2,999 tokens the device is busy for
+2,576 to 2,578 of the 2,621 ms, and the F32 K/V pair that was not adopted
+is 180 ms of that.
+
+`ANTFLY_A4B_SCHEDULE_OFF` did not work for names read on the Zig side:
+`scheduleOff` cached its answer in a container that captured nothing, so
+every property shared the first one's answer. Each property now has its
+own.
+
+On CUDA, Qwen3 GGUF decode cost 12 ms a token in every mode (planned,
+legacy replay, eager), and the time was on the device: with a stream
+synchronize after every launch, 7 ms of it sat in the 70 one-row Q4_K
+projections a token that took the encoders' tensor-core kernel, which
+unpacks the whole matrix for one row (102 us a call against 33 us for the
+per-row tile kernel). One-row Q4_K projections now stay on the tile
+kernels unless `ANTFLY_CUDA_QMATMUL_VARIANT` names a variant, which gives
+172 tok/s on a short prompt and 116 after a 3,600-token one (84 and 69
+before) with the same token ids. Forcing the q8_1 integer row GEMV on
+every projection is slower (68 tok/s, a quantize launch per projection)
+and changes the ids. With that fixed, the same profile put the gate/up
+pair tile kernel first (59 us a call) against 10 us for the q8_1 row GEMV
+that Q, K and V take from the norm's q8_1 copy. A one-row Q4_K pair whose
+input carries that copy now runs as two row GEMVs
+(`ANTFLY_INFERENCE_CUDA_KQUANT_PAIR_Q8_1=0` keeps the pair kernel): 205
+tok/s against 173, and 127 against 114 after the 3,600-token prompt with
+the same ids there. On the short prompt the greedy text changes at token
+63 of 200 ("reason to keep it going" against "reason they keep it").
+llama.cpp is no referee for that token: its CUDA and CPU builds part from
+each other by token 12 on this prompt and from both of ours by token 25.
+What remains is launch count, about 480 a token.
+
+## Inkling 2 on ComputeBackend ops
+
+`architectures/inkling2_ops.zig` runs Inkling 2's decode step on
+`ComputeBackend` ops, following the resident CUDA decoder
+(`inkling2_decoder_cuda.zig`) visit for visit, and `inkling2-ops <model dir>
+<prompt> --backend metal|cuda` prints its greedy ids for a token-by-token
+comparison with the session. On a GB10 it gives the session's
+(`chat`) text over 32 tokens at 25.0 tok/s against the session's 28.0, one
+token per step without graph replay; on an M4 Max it gives the Metal
+session's text on both test prompts at 20.6 to 23.9 tok/s. Its load reads
+the mapped checkpoint in file order with sequential readahead; the
+reader's random-access hint had left the GB10 upload at 14 MB/s, 1,263 s
+for 18 GB, and it now takes 109 s.
+
+`--plan` runs the same step through a plan (`stepPlanned`), with the
+same ids as the eager step on both backends. The rolling conv history and
+the KV page-id tensor are new tensors each step, so the step adopts them by
+role (`plan.adoptAs`). The step declares its window start as a third
+step value (`beginStepWithExtra`), and paged relative attention and the
+log-scaled head norm declare the operands that take the step's values.
+On Metal 24 of 29 forwards of a short prompt are guided (3 before
+operands were declared, when a layer index equal to the position took
+its slot). CUDA graph capture still declines: Inkling's entries are not
+among the backend's step entries.
+`ANTFLY_INFERENCE_PLAN_STATS=1` logs the op and arguments at each
+forward's first divergence.
+
+- The residual is a stack of five BF16 blocks. The 48 visits of the
+  checkpoint schedule run layers 0-5, three passes over the core layers
+  6-17, then 18-23. A block completes at every sixth layer. The core passes
+  save the stack top before the first pass and restore it before each later
+  one, banking the two blocks the previous pass completed.
+- Each sublayer reads a softmax mix over the stack (`residualDepthMix`)
+  against a per-layer query; later passes blend that mix with the banked
+  blocks through a gated rank-64 controller (`gatedResidual`).
+- Attention is one op (`pagedRelativeAttention`): the keys' and values'
+  four-tap causal convolution and per-head norm, the write into the paged
+  planes of the shared hybrid page table (`runtime/kv/hybrid_paged.zig`),
+  and the paged attention with relative-position logits, per-head sinks and
+  an output gate. Queries and relative queries go through
+  `logScaledHeadNorm`, with the length scale on global layers only.
+- Attention and expert outputs pass a four-tap convolution
+  (`causalTapConv`) and join the stack through `residualSum3`. The experts
+  are the generic `moeSelectRoutesTensor` (biased sigmoid) and
+  `moeRoutedExperts` with block-scaled NVFP4/MXFP8 weights and capped SwiGLU.
+- Four small generic ops carry the rest: `bf16Linear` (BF16-weight
+  projection with an optional F32 softcap output), `elementView` and
+  `copyElements` (rows of device tensors in place), and `indexedRowRms`
+  (an embedding row with its norm).
+
+The kernels behind these ops are `lib/tile` descriptions rendered for both
+backends, with the shared arithmetic as fragments: `head_norm.zig`,
+`causal_conv.zig`, `decode_attention_online.zig` (the `online_per_key`
+order of decode attention: one key at a time through a running softmax,
+which rounds differently from the chunked order and stays a separate
+declared order), `prefill_attention.zig`'s `cuda_paged_relative_tiles`,
+`block_scaled.zig` (E2M1/E4M3/E8M0 decoders and the capped SwiGLU) and
+`residual.zig`. The regenerated CUDA images keep every entry's
+floating-point instruction sequence; `row_gemv` gained NVFP4 and MXFP8
+formats over repacked 32-value blocks, rendered only where an entry uses
+them.
+
+## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
+
+`diffusion_gemma_ops.zig` runs a text refinement pass with existing
+`ComputeBackend` ops; `diffusiongemma-ops` compares it with the hand-built
+`TextModel.refine` (ids for each canvas position, logits, interleaved
+timing, a per-layer bisect). No backend op was missing. Routing calls the
+hand-built `partitionTopEight`: BF16 router logits tie at the eighth place
+often enough that a lowest-index rule picked other experts on 246 of 2,048
+rows of layer 0. On the Q4_0 checkpoint on a GB10 the logits and all 256
+ids match exactly, and a pass takes the hand-built path's time (both
+dequantize expert slices on the host; 5.4 s in a release build). Experts
+on the device through `moeRoutedExperts` take 0.58 s a pass but differ by
+0.4 to 0.6% a layer, which moves 141 of 256 first-pass ids, so that path
+is not merged.
+
+`qwen4_ops.zig` loads the ModelOpt NVFP4 checkpoint
+(`qwen4_nvfp4_weights.zig`) and routes its experts through separate
+gate, up and down block-scaled projections. The CUDA weight upload
+widened every `.u8` tensor to F32, a float a packed byte, which gave
+near-zero expert output; plain `.u8` tensors now upload as they are. With
+that, routing matches the hand-built graph (same eight experts, weights
+within 0.2%) and each expert stage is within 0.3% of a float64 decode of
+the checkpoint bytes. Against the hand-built graph on a GB10:
+
+| Prompt | Ids | Hand-built | Ops |
+| --- | --- | --- | --- |
+| One-word answer | same | 31–33 tok/s | 49–52 tok/s |
+| 40 tokens | same for 11, then part | 43–45 tok/s | 26.5 tok/s |
+
+Fed the hand-built graph's tokens, ops predicts the same next token on 40
+of 41 steps. The hand-built graph stays: ops is slower on sustained decode
+and its routed projection is still a hand-written prototype kernel.
+
+## CUDA results on the GB10, 2026-12-19
+
+Measured on one GB10 against llama.cpp with the same GGUF, prompt and
+token budget, greedy, three runs a side. The host is shared, so readings
+taken while another tenant held the GPU are left out.
+
+| Model | Case | Antfly | llama.cpp |
+|-------|------|--------|-----------|
+| Qwen3 0.6B Q4_K_M | decode, short prompt | 280 tok/s | 361-364 tok/s |
+| Qwen3 0.6B Q4_K_M | decode after 3,614 tokens | 144 tok/s | 214 tok/s |
+| Qwen3 0.6B Q4_K_M | prefill, 3,614 tokens | 496-516 ms | 162-170 ms |
+| Gemma 4 E2B | decode, short / long | 129 / 118 tok/s | 127 / 114 tok/s |
+| Gemma 4 E2B | prefill, 3,465 tokens | 783-785 ms | 213-261 ms |
+| Gemma 4 E4B | decode, short | 55-60 tok/s | 54 tok/s |
+| Gemma 4 A4B | decode, short | 82.8-83.5 tok/s | 60.5-60.7 tok/s |
+| Gemma 4 A4B | decode after 3,465 tokens | 73.2 tok/s | 54.0-54.4 tok/s |
+| Gemma 4 A4B | prefill, 3,465 tokens | 4.0 s | 1.5 s |
+| Gemma 4 E2B | audio, decode | 108-110 tok/s | 108-115 tok/s |
+| Gemma 4 E4B | audio, decode | 64-65 tok/s | 48-55 tok/s |
+| Qwen4 35B-A3B Q4_K_M | decode (`qwen4-ops`) | 28.9-29.0 tok/s | 44-58 tok/s |
+
+llama.cpp has no video input on that host (no ffmpeg) and no whisper.cpp
+build, so A4B video (56-60 tok/s decode) and Whisper have no reference
+there. The image rows are not in the table: llama.cpp caps an image at 280
+tokens by default and the CLI numbers include one-time encoder setup, so
+those need the equal-token warm-server recipe.
+
+What changed to get here:
+
+- **Qwen3 decode frames relaunch.** Two launches carried per-step values
+  in their arguments, so no two recordings matched: dense grouped
+  attention baked the KV length and position, and the q8 RMS ring advanced
+  across steps. Attention now reads the step's device words (batch 1, one
+  query row, no mask, bias or sliding window) and the ring phase resets at
+  `uploadStep`. Launches per token went from about 540 to 17.5 and decode
+  from 238 to 280 tok/s. After a long prompt a step still takes about 129
+  launches.
+- **Temporary buffers are matched by size.** The device temporary cache
+  handed the smallest cached buffer at least as large as the request, so
+  a 4 KB request took a 42 MB buffer and the next 42 MB request paid a
+  synchronous allocation (about 1.6 ms). `Policy.tempFits` accepts a
+  cached buffer only when the waste is at most the request or a slack
+  (`ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB`; 1 MiB by default for
+  resident A4B). A4B image preparation went from about 1.5 s to 1.0-1.2 s
+  with the same output.
+- **One-row Q8_0 projections.** The latest Qwen4 release stores most
+  matrices as Q8_0. A single row went to a kernel with one thread per
+  output walking the whole input (500 us a call) or to the tensor-core
+  kernel, which unpacks the matrix for one row. Both now take the tiled
+  one-row kernel: 7.7 to 20 tok/s. The summation order differs, so long
+  greedy outputs can diverge from the old kernel's; the ids checked
+  against llama.cpp are unchanged. What remains is launch count: about
+  3,500 launches a token, most of them the hyper-connection read and
+  write built from elementwise ops.
+- **Qwen4 release.** The release is qualified by content (architecture,
+  block count, widths, PLE arrays, tensor count), not file hash, and the
+  PLE table format (IQ4_NL or Q5_0) comes from the GGUF. `qwen4-ops`
+  matches llama.cpp's ids on text and its prompt-token count with an
+  image. The hand-built CUDA graph hard-codes the earlier release's
+  tensor types (Q4_K token embedding, Q5_0 table) and refuses the new
+  release; it still serves the ModelOpt NVFP4 checkpoint until the ops
+  forward loads that one too.
+- **Qwen4 hyper-connections and narrow projections.** The stream read
+  and write of each hyper-connection are one kernel each instead of a
+  chain of elementwise ops, and a one-row F32 projection with an input of
+  2,048 or more (the routers and the shared-expert gate) takes the tiled
+  kernel instead of one thread per output walking the input. Decode went
+  from 20 to 29 tok/s. Q8_0 projections use the tiled kernel at every
+  row count, which took a 223-token prefill from 4.99 s to 2.88 s. The
+  ids checked against llama.cpp are unchanged; longer greedy outputs
+  differ from the previous kernels' in summation order. A one-row BF16
+  projection on the tiled kernel was slower than the vendor GEMM (25.7
+  to 26.4 against 27.1 to 28.2 tok/s) and was not kept.
+- **A4B decode attention after a long prompt.** The value consumer of the
+  contiguous decode attention walked every visible key in one block (185
+  us a call at 3,000 keys against 11 us on a short prompt). Eight blocks
+  now each reduce one chronological share to a (max, denominator, sums)
+  triple and a second kernel folds the shares in order. Decode after a
+  3,465-token prompt went from 55.7 to 73.2 tok/s with the same ids.
+  `ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VALUE_SPLITK=0` restores the single
+  block.
+- **Int8 tensor-core products are not a prefill route.** A Q4_0 or Q4_K
+  weight against a Q8_1 activation on `m16n8k32` integer MMA reached 4.5
+  to 10 TFLOP/s on the GB10, against 56 to 87 for the BF16 vendor GEMM at
+  2,048 rows.
+- **Gemma 4 content streams token by token.** The server held all public
+  content until the end of the turn whenever the model had a reasoning
+  channel, although nothing consumed reasoning deltas. Content is now
+  deferred only when a reasoning callback is wired. E2B and E4B stream
+  48 chunks with the first at 21 to 63 ms warm on Metal and CUDA; the
+  non-streaming output is unchanged.
+- **Load-time hashing.** A Linux build targets the baseline CPU, so the
+  standard library's SHA-256 ran in software (about 0.4 GB/s on the
+  GB10). Model files were hashed twice at load: the receipt check of a
+  managed installation and, for EmbeddingGemma 2, the identity digest.
+  `util/sha256.zig` checks the running CPU for the SHA instructions, and
+  the identity digest of the weights is remembered beside the file under
+  the file's identity and change times. An EmbeddingGemma 2 cold start
+  went from 9.8 s to 3.0 s with the same model identity. The A4B
+  prepared-pack check uses the same hash.
+- **Verification at pull only.** A managed installation's receipt lists
+  each file's SHA-256. The pull checks every file against it as the file
+  lands, and until now every load hashed every file again. A load now
+  checks that each file exists, is a regular file and has the receipt's
+  size, as llama.cpp and the Hugging Face cache do, and keeps the checks
+  that a file did not change or get retargeted while the model was being
+  built. Small files that are read into memory anyway (configuration and
+  tokenizer files) are still compared with their digest. A file that is
+  damaged after the pull without changing size is no longer detected at
+  load; pulling again repairs it. On the GB10 the receipt hash of an
+  11 GB E4B installation was about 4.5 s of every start with the SHA
+  instructions in use.
+- **Cold file reads.** A load drops its weight file from the OS file
+  cache when it finishes, so that a unified-memory host does not hold the
+  weights twice, and the next start reads the file back from storage.
+  That read went through page faults on the mapping: one readahead window
+  per fault during the upload, and one 4 KiB page per fault where host
+  preparation reads the tensor region, which is advised random. A CUDA
+  load now reads the file once in order before it prepares host weights
+  (`c_file.readAheadFile`). On the GB10, cold starts with 64 generated
+  tokens went from 26 to 31 s to 2.0 s for Qwen3 0.6B, from 9.1 to
+  10.4 s to 4.4 s for E2B and from 13.9 to 14.5 s to 6.9 s for E4B,
+  with identical output. A4B reads its sources through its own staged
+  pipeline and is unchanged at 4.2 to 4.5 s.
+- **Chat timing for resident sessions.** `chat --print-timing` divided a
+  resident session's tokens by the whole turn, prefill included, so
+  Inkling 2 and Qwen4 sessions reported a fraction of their decode rate.
+  It now uses the span after the first token. Inkling 2 on Metal decodes
+  at 23.1 tok/s through the session. `inkling2-ops` started at 20.4 and
+  is at 21.9 with identical token ids after three changes: one stacked
+  projection per distinct input instead of one per projection (21.0),
+  one two-query depth mix per bank table shared by the two gated
+  residuals that read it (21.2), and releasing each visit's temporaries
+  at the end of the visit so the frame's buffer pool reuses them instead
+  of allocating about 1,400 buffers per token (21.9). Mixing each whole
+  bank query table once per loop pass, as the session does, instead of
+  once per visit removes 43 of 160 depth-mix kernels per token (22.3).
+  Opening one compute encoder per visit instead of one per kernel (about
+  1,375 per token; the session uses 3) gives 22.8. Frame timelines show
+  the host is not the limit: it encodes a step in about 4 ms and then
+  waits on the device.
+  Submitting the frame after every visit is the best interval measured
+  (wider intervals were up to 2% slower, one submit per token 10%
+  slower), and sampling costs 0.16 ms per token.
+- **Split GGUF checkpoints.** `antfly inference pull` selects a split
+  checkpoint as its complete shard set, merges it, re-parses the merged
+  file and only then removes the shards and writes the receipt.
+
+## Gemma 4 CUDA prefill on the GB10, 2026-12-22
+
+Warm servers, one request at a time with `max_tokens` 1 and a prompt
+prefix that changes per request, seven requests an arm with the arms
+alternated, GPU otherwise idle. Milliseconds, median (the spread was
+under 3% unless noted); llama.cpp is v1.2.0 with the same GGUF. The
+token ids of every row are those of the previous build.
+
+| Model | Prompt tokens | Before | Now | llama.cpp |
+|-------|---------------|--------|-----|-----------|
+| E2B | 31 | 18.9 | 19.3 | 22.4 |
+| E2B | 198 | 26.4 | 26.5 | 31.7 |
+| E2B | 801 | 69.6 | 49.5 | 60.1 |
+| E2B | 3,481 | 442 | 205 | 179 |
+| E4B | 31 | 44.7 | 44.2 | 44.7 |
+| E4B | 198 | 60.0 | 59.7 | 63.2 |
+| E4B | 801 | 131 | 132 | 143 |
+| E4B | 3,481 | 532 | 530 | 472 |
+| A4B | 35 | 120 | 120 | 101 |
+| A4B | 202 | 212 | 152 | 157 |
+| A4B | 805 | 632-648 | 635 | 385 |
+| A4B | 3,485 | 2,710-2,793 | 2,697 | 1,202 |
+
+Decode on the same servers: E2B 131 against 121 tok/s, E4B 72 against 68,
+A4B 83 against 80 to 85. The two A4B ranges are the same configuration on
+two server starts; the change at those lengths is inside that spread.
+
+Two changes:
+
+- **Single-KV prefill attention.** A model with one KV head (E2B) kept the
+  16-row MMA prefill tiles up to 8,192 keys and only then took the wide
+  flash kernel E4B already uses. With a synchronization after every
+  launch, the 30 attention launches of a 3,473-token prompt were 263 of
+  431 ms of GPU time on the tiles and 26 of 193 ms on the flash kernel.
+  The flash kernel now serves a single-KV prefill past 512 keys
+  (`ANTFLY_INFERENCE_CUDA_SINGLE_KV_FLASH_MIN_KEYS=8192` restores the
+  tiles). Below 512 keys the two kernels' sums differ enough to change a
+  greedy continuation of the short baseline prompt, so short prompts keep
+  the tiles.
+- **Routed expert tiles below a full packet.** The grouped 16x8 MMA tiles
+  of the resident A4B expert projections were taken only for 256-row
+  packets; a short prompt and the tail packet of a long one ran the
+  per-route row kernels. They now start at 64 rows
+  (`ANTFLY_INFERENCE_CUDA_ROUTED_TILE_MIN_ROWS=256` restores full packets
+  only). Below 64 rows the tiles are slower, because every expert's
+  routes are padded to whole tiles.
+
+Where a 3,473-token prefill spends its GPU time now (synchronized
+launches; these sums match the wall time within 10%):
+
+- E2B, 193 ms: vendor GEMM 80, the GELU-gate multiply 17, the PLE gate
+  slice 16, attention 26, F32 to BF16 conversion 13, norms and rotary
+  the rest.
+- E4B, 502 ms: vendor GEMM 247, the gate multiply 44, the PLE gate slice
+  38, F32 to BF16 conversion 33, attention 41, residual norms 22.
+- A4B, 2.64 s over 17,400 launches: routed expert tiles 1,015 (gate/up
+  686, down 330), paged two-stage attention 790, and the dense
+  projections 650 (291 of it dequantizing each Q4_0 weight to BF16 again
+  for every 256-row packet, 282 the vendor GEMM, 70 the activation
+  conversion).
+
+What is left against llama.cpp is in that list. E2B and E4B are 12 to 15%
+behind at 3,500 tokens and the elementwise passes around the GEMMs are
+the part not shared with it. A4B is behind by 2.2 times at 3,500 tokens:
+llama.cpp runs every Q4_0 product, routed or dense, as one integer
+tensor-core kernel on quantized activations and attends with one flash
+kernel, where the A4B path dequantizes dense weights per packet and reads
+its TurboQuant KV pages in two stages. Tried and not kept: resident BF16
+mirrors of the 205 dense A4B weights (identical ids, about 5% at 3,500
+tokens and more below 1,000, but 3.1 GiB past the resident envelope), and
+the Q16 flash prefill for A4B at all lengths (2.95 to 2.55 s in a debug
+build, but it reads unquantized keys and the ids change).
+
+A plan frame recorded without an executable was launched anyway: the
+graph handle type is nullable and `keepLog` returned it inside an
+optional, so "no executable yet" arrived as a present null handle.
+`cuGraphLaunch(NULL)` failed with `CUDA_ERROR_INVALID_VALUE`, which was
+logged once per request for Qwen3 generation and Nemotron 3 diarization,
+and the segment ran again without a frame. The first recording now takes
+the ordinary executable path; output and timing are unchanged.
+
+### A4B prefill chunk size
+
+The 256-row packets of a long A4B prompt were not a choice. Prefill
+admission halves the chunk until its scratch estimate fits the runtime's
+scratch reserve, and the resident-expert request carried the 64 MiB
+default, against an estimate of 433 MiB for 2,048 rows of the qualified
+geometry. A prompt past the first-token coalescing limit therefore ran as
+256-row chunks, and so did every served prompt above 256 tokens: an
+805-token request was four chunks on the server and one in the CLI.
+`--prefill-chunk-size`, `--scratch-budget-mb` and `--backend-budget-mb`
+do not reach this reserve.
+
+The device-sized request now also grows the reserve to 512 MiB where the
+device has that much room beside the grown KV cache
+(`resident_expert_prefill_scratch_mb`, added on top of the envelope so the
+weights keep their share; `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB=0`
+restores the 64 MiB reserve and the 256-row chunks). A 3,485-token prompt
+is two chunks and 3,457 launches instead of fourteen and 17,401. Same
+method as the table above, seven requests an arm, the switch as the
+second arm, identical ids at all four lengths and on the image prompt:
+
+| A4B prompt tokens | Reserve 64 MiB | Now | llama.cpp |
+|-------------------|----------------|-----|-----------|
+| 35 | 120.2 | 118.2 | 90.6 |
+| 202 | 153.6 | 155.9 | 158.0 |
+| 805 | 635.4 | 378.3 | 383.3 |
+| 3,485 | 2,693 | 1,990 | 1,198 |
+
+Where the 3,477-token CLI prefill spends its GPU time now (synchronized
+launches, 1.97 s): routed expert tiles 689 (gate/up 439, down 251), paged
+two-stage attention 785 (scores 458, values 327), vendor GEMM 186,
+activation conversion 61, Q4_0 to BF16 dequantization 43 (291 in the 256-row packets above; it is paid once a
+chunk), expert combine 45.
+
+Measured and not kept, all with identical ids:
+
+- **Eight-route expert tiles.** One MMA whose upper eight fragment rows
+  repeat the lower eight with the other half block kept gives both
+  half-block sums at once, and an expert's routes pad to eight instead of
+  sixteen. It matched the row kernels bit for bit in
+  `check_routed_q4_mma.cpp` at thirteen row counts and was 8 to 15%
+  slower than the sixteen-route tiles at every length (466 + 258 against
+  422 + 225 ms at 3,477 tokens): each route reads its weights twice as
+  often. Grouping routes 16,384 at a time instead of 4,096 was worth 3 to
+  12% of the tile time in the same harness, about 2% of a long prefill,
+  and was not worth a regenerated image.
+- **Tiles below 64 rows.** A threshold of 16 times well with a
+  synchronization after every launch (53 against 71 ms for the two
+  projections of a 28-row packet) and is slower on a warm server (139
+  against 120 ms at 35 tokens).
+
+The remaining A4B steps change greedy ids and are in the next section.
+
+E2B and E4B are unchanged by this: they already prefill in 2,048-row
+chunks, and remain ahead of llama.cpp to 800 tokens and 15% (207 against
+178 ms) and 13% (529 against 467 ms) behind at 3,481.
+
+### A4B prefill requalified against llama.cpp
+
+Three existing kernel families are now the A4B default on the GB10 where
+the device has room. All change the sums, so the A4B continuations were
+requalified against llama.cpp rather than against the earlier ids.
+
+- **Flash attention.** The Q16 flash kernels attend every chunk of 512
+  rows or more (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the
+  paged two-stage kernels). Attention at 3,477 tokens goes from 785 to
+  151 ms.
+- **Packed expert planes.** The routed tiles on the raw GGUF layout need a
+  second MMA a block to reproduce the row kernels' half-block sums. The
+  packed planes are a second copy of the expert weights laid out for one
+  MMA a block, the arithmetic llama.cpp's integer kernel uses. Both
+  projections take them from 128 rows
+  (`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=off` restores the
+  tiles; `..._PLANES_MIN_ROWS` moves the threshold). Routed experts at
+  3,477 tokens go from 689 to 395 ms.
+- **Dense BF16 weight mirrors.** The 205 dense Q4_0 weights keep a BF16
+  mirror, so a chunk no longer dequantizes them before the vendor GEMM.
+  The mirrors serve packets of 128 rows or more
+  (`ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL=0` drops them;
+  `ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS` moves the threshold).
+
+The planes need 12,252 MiB and the mirrors 3,138 MiB beside the 16 GiB of
+resident weights. The earlier `ResidentExpertBudgetExceeded` with the
+planes was exactly that: 28.3 GB of weights against a 16.0 GB weight
+share; the 512 MiB scratch reserve and the dequantization space do not
+come near it. The device-sized request now adds a prefill weight share of
+15,400 MiB (`resident_expert_prefill_weights_mb`) when the device has that
+much room beside the grown KV cache and scratch reserve, and the planes
+and mirrors are built only when the envelope carries it
+(`residentExpertPrefillWeightsAdmitted`). On the GB10 the backend budget
+goes from about 24,000 to 39,400 MiB and a cold CLI process from 6.1 to
+9.2 s. `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB=0` keeps the
+qualified share, without planes or mirrors. A device without the room
+keeps the previous routes and ids.
+
+Validation, per the requalification rule: 13 text prompts of 28 to 3,477
+tokens plus 16 short ones of 20 to 101, 64 greedy tokens each, llama.cpp
+v1.2.0 CUDA fed the same token ids at temperature 0. "Old" is the three
+switches off in the same binary. llama.cpp bans the end-of-turn token
+under `ignore_eos`; a run that agrees until this runtime emits it (by a
+margin of 12 or more) is counted as agreeing to the end. The margin is the
+difference, on this runtime, between the logits of the two candidate
+tokens at the first divergence from llama.cpp.
+
+| Prompt | Tokens | Old: first divergence (margin) | New: first divergence (margin) | Last prefill logits, old against new: max abs, top 5 |
+|--------|--------|--------------------------------|--------------------------------|------|
+| short | 28 | none | none | 0, same |
+| q60 | 62 | end of turn at 46 | end of turn at 46 | 0, same |
+| c480 | 113 | 32 (0.010) | 32 (0.010) | 0, same |
+| p200 | 194 | none | none | 1.06, same |
+| c1400 | 304 | 6 (0.058) | 6 (0.205) | 0.31, same |
+| c2200 | 468 | 17 (0.014) | 2 (0.026) | 1.12, order differs |
+| p800 | 797 | 25 (0.025) | 20 (0.047) | 0.40, order differs |
+| c5200 | 1,087 | 48 (0.024) | 48 (0.028) | 1.65, same |
+| c7000 | 1,457 | 21 (0.096) | 22 (0.465) | 0.65, same |
+| c9000 | 1,871 | end of turn at 56 | end of turn at 56 | 0.53, same |
+| c11000 | 2,282 | 6 (0.062) | 11 (0.231) | 0.87, same |
+| c12500 | 2,593 | 39 (0.117) | 39 (0.287) | 1.85, order differs |
+| long | 3,477 | 1 (0.552) | 1 (0.177) | 1.04, order differs |
+
+Old and new each match llama.cpp exactly on 2 of 13 and to the end of
+turn on 4 of 13; every divergence on either side is a near tie (largest
+margin 0.55 old, 0.47 new, against logit gaps of 12 or more at a decided
+token). The 16 short prompts run the old routes and are bit-identical:
+10 exact and 13 to the end of turn on both sides. The first-token logits
+relative to the top token, compared with llama.cpp's top-5 log
+probabilities: mean absolute error 0.579 old and 0.598 new, maximum 1.505
+old and 1.315 new, the same top token on 13 of 13 and 62 of 65 top-5
+entries shared on both sides. The image prompt's 64 ids are unchanged.
+The flash kernels alone match on one prompt more (5 of 13, the long
+prompt to the end of turn at 55); the planes and mirrors move single
+near ties both ways.
+
+The thresholds are from the same rule. Mirrors at every packet size take
+the 35-token request from 120 to 75 ms, ahead of llama.cpp, but on the 16
+short prompts they match llama.cpp to the end on 8 where the on-the-fly
+Q4_0 kernel matches 13 (all flips near ties, largest 0.29); planes from
+64 rows flipped one first token at 79 rows (margin 0.048). Both stay
+opt-in below 128 rows (`ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS=2`,
+`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES_MIN_ROWS=0`).
+
+Baseline ids (md5 prefix of the printed ids; CLI, `--ignore-eos`,
+temperature 0): short `afdf0229ad95` and 194 tokens `e6d45a98382c`
+unchanged; 797 tokens `dcf02d23d90c` to `c64ceeef9343`; 3,477 tokens
+`be0d0fa27123` to `88657f42bdf6`; image `2175dc67415d` unchanged. The
+three switches off, or the weight share at 0 with flash off, give the old
+ids. E2B, E4B and Qwen3 ids are unchanged. No kernel image was
+regenerated.
+
+Warm servers, ReleaseFast, one-token requests, GPU idle at the start,
+arms alternated, median of seven (the switches-off column is from its own
+pair against the same defaults, median of five):
+
+| A4B prompt tokens | Switches off | Now | llama.cpp |
+|-------------------|--------------|-----|-----------|
+| 35 | 119.9 | 120.0 | 94.9 |
+| 202 | 153.5 | 110.9 | 157.3 |
+| 805 | 374.1 | 248.3 | 386.5 |
+| 3,485 | 2,029 | 1,019 | 1,215 |
+
+Decode on the same servers is 78 to 81 tok/s against 78 to 80 for
+llama.cpp. With every switch off it measured 1 to 3% above the new
+defaults in one pair (81.3 to 82.5 against 80.0 to 81.6).
+
+Where the 3,477-token prefill spends its GPU time now (synchronized
+launches, 968 ms from 1,972): expert planes 395 (gate/up 228, down 167),
+vendor GEMM 180, flash attention 151, expert combine 45, F32 to BF16
+conversion 39, no dequantization.
+
+What is left:
+
+- **A4B at 35 tokens** is behind llama.cpp under the rule above. Warm
+  attribution (118 ms of GPU): the on-the-fly Q4_0 BF16 tensor-core kernel
+  59, expert row kernels 37, F32 projections 9. The vendor GEMM on
+  mirrors takes the first to 20 and the request to 75 ms, at the cost
+  described. A variant of the on-the-fly kernel that reads the mirror
+  instead of unpacking Q4_0 would keep the sums and most of the time; it
+  is a new kernel and a regenerated image.
+- **E2B and E4B at 3,481 tokens** are 14% and 12% behind (208 against 182 ms and 532 against 473), and E4B at 31
+  is level. At 3,473 tokens E4B spends 491 ms of GPU: vendor BF16 GEMM
+  248, GELU-gate multiply 43, PLE gate slice 35, F32 to BF16 conversion
+  32, flash attention 41, norms 55. llama.cpp runs these products as its
+  integer Q4_0 kernel on 512-token batches with no conversion passes.
+  Measured without new kernels and not enough: BF16 weight mirrors (E4B
+  525 to 474, E2B 193 to 178 with changed long ids), the PLE gate fusion
+  off (476), BF16 norm outputs (no gain), the cuBLASLt tuning profile
+  (238 to 229 of GEMM time, with a nondeterministic algorithm choice),
+  512- and 768-row chunks (slower). Closing it takes new kernels: a fused
+  gate multiply that writes BF16 (about 29 ms on E4B), the PLE gate
+  through the GEMM (25), BF16-only norm outputs (10), or an integer
+  Q4_0 by q8_1 dense family.
+
+### Q4_0 register tiles and expert block projections on CUDA
+
+Three kernel families were written for the rows still behind llama.cpp
+v1.2.0 on the GB10. One is a default, one is the fallback when planes
+are off, one was measured and dropped.
+
+**Dense integer Q4_0 by q8_1 (dropped).** A tensor-core integer MMA
+prototype (weights unpacked once per tile, bit-exact against its scalar
+reference) against the vendor BF16 GEMM, per kernel, milliseconds:
+
+| Rows x in -> out | Integer MMA | Vendor BF16 GEMM |
+|------------------|-------------|------------------|
+| 2,048 x 2,560 -> 10,240 | 1.38 | 1.32 |
+| 2,048 x 10,240 -> 2,560 | 1.78 | 1.43 |
+| 2,048 x 2,560 -> 2,560 | 0.46 | 0.33 |
+| 2,048 x 1,536 -> 6,144 | 0.70 | 0.55 |
+| 2,048 x 6,144 -> 1,536 | 0.67 | 0.53 |
+| 512 x 2,560 -> 10,240 | 0.42 | 0.38 |
+| 512 x 10,240 -> 2,560 | 0.53 | 0.36 |
+
+The vendor GEMM wins every shape at both row counts, so the family is
+not wired and E2B and E4B keep the GEMM on mirrors.
+
+**Q4_0 K16 register tiles (default).** `lib/tile`
+`dense_bf16_projection.cuda_k16_tiles` describes two tiles
+(`m16n32`, `m48n32`) that read the GGUF Q4_0 blocks, convert each block
+to BF16 in registers and feed `m16n8k16` MMA directly, with the staged
+kernel's summation order. They are a standalone image
+(`dense_bf16_projection_k16.ptx`), launched by
+`ops/cuda/dense_bf16_tiles.zig` for the shapes the staged tensor-core
+kernel took, at up to 256 rows or for weights of at most 2^20 cells.
+`scripts/check_cuda_dense_bf16_k16.cpp` compares them with both staged
+kernels bit for bit: 152 cases, no mismatch. Cold-cache milliseconds per
+launch, staged against tiles: 35 x 2,816 -> 2,816 0.30 to 0.15;
+35 x 2,816 -> 704 0.30 to 0.12; 35 x 2,560 -> 10,240 0.49 to 0.28;
+35 x 10,240 -> 2,560 0.98 to 0.53; 3,481 x 256 -> 2,560 0.67 to 0.26.
+On A4B at 35 tokens the dense projections go from 59.5 to 22.4 ms of GPU
+time (175 launches) and the request from 120 to 84 ms. Ids are unchanged
+on A4B, E2B, E4B and Qwen3 at all four lengths, and the 16 short prompts
+match llama.cpp exactly as before (13 of 16 to the end, zero logit
+difference against the staged kernel).
+`ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES=0` keeps the staged kernel.
+
+**Expert block projections (fallback when planes are off).**
+`antfly_routed_gate_up_q4_0_q8_1_mma64x16_f32` and
+`antfly_routed_down_q4_0_q8_1_mma64x32_f32` run the plane kernels'
+arithmetic on the packed GGUF expert banks the row kernels already
+read, over routes grouped by `antfly_group_routes_u32_tile16384_pad64`.
+`scripts/gemma4/check_routed_q4_mma.cpp` shows their outputs bit-identical
+to the plane kernels on the real banks, and the ids and the 13 long
+prompts are identical to planes. They are in the main image, so it was
+regenerated with CUDA 13.2.86 and the four Q4 receipts
+(`native_source_rename_{fatbin,sm89}`, `native_source_q8_1_{fatbin,sm89}`)
+were re-bound with no changed instruction or resource.
+`ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_BLOCKS_MIN_ROWS` (default 128,
+0 disables) sets where they replace the row kernels.
+
+What each resident copy buys on A4B (ReleaseFast, warm, one-token
+requests, median of five against the defaults in the same pair; device
+memory of the server process after a 3,483-token request):
+
+| Layout | Device MiB | 202 | 805 | 3,485 |
+|--------|-----------|-----|-----|-------|
+| Planes and mirrors (default) | 31,020 | 108 | 242 | 1,006 |
+| Blocks, mirrors (planes off) | 18,769 | 158 | 268 | 1,011 |
+| Row kernels, mirrors (planes and blocks off) | as above | 144 | 311 | 1,285 |
+| Planes, no mirrors | 27,940 | 136 (122) | 271 | 1,070 |
+| Neither copy (blocks) | 15,689 | 171 | 289 | 1,054 |
+
+The 35-token request is 83 to 84 ms in every layout. Planes are 12,251
+MiB and buy 50 ms at 202 tokens and 26 at 805, nothing at 3,485; mirrors
+are 3,080 MiB and buy 14, 27 and 57 ms (the default measured 122 ms at
+202 tokens in the mirrors pair). The block kernels are the one-resident-form
+layout: against llama.cpp (159 to 161, 396 to 413, 1,215 to 1,241) they
+stay ahead at 805 and 3,485 tokens and tie at 202, so planes remain
+the default and `ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES=off`
+gives the 12 GB back at that cost. At 128 to about 600 routed rows a
+block launch is slower than a plane launch (gate/up 2.62 against 1.47 ms
+at 128 rows, 2.86 against 3.10 at 870, 3.38 against 6.22 at 2,048).
+
+Warm servers, ReleaseFast, one-token requests, GPU idle at the start of
+each model (E2B started at 9%), median of seven, first order then the
+reverse order:
+
+| Model | Prompt tokens | Antfly | llama.cpp |
+|-------|---------------|--------|-----------|
+| A4B | 35 | 87.3, 83.7 | 95.0, 94.6 |
+| A4B | 202 | 108.3, 108.8 | 160.9, 158.7 |
+| A4B | 805 | 244.2, 233.7 | 395.6, 412.9 |
+| A4B | 3,485 | 1,005, 1,008 | 1,215, 1,241 |
+| E4B | 31 | 45.1, 44.6 | 42.8, 43.3 |
+| E4B | 198 | 59.4, 59.1 | 62.2, 62.0 |
+| E4B | 801 | 130.7, 130.3 | 141.6, 143.2 |
+| E4B | 3,481 | 507.3, 509.0 | 470.3, 470.4 |
+| E2B | 31 | 19.2, 18.3 | 20.9, 20.3 |
+| E2B | 198 | 26.8, 25.6 | 30.5, 28.8 |
+| E2B | 801 | 48.8, 48.3 | 61.5, 58.0 |
+| E2B | 3,481 | 201.6, 202.7 | 177.9, 179.5 |
+
+Still behind:
+
+- **E4B and E2B at 3,481 tokens** (8% and 13%). The register tiles took
+  the 256 -> 2,560 PLE projection (E4B 532 to 507, E2B 208 to 202). E4B
+  spends 475 ms of GPU: vendor GEMM 228, GELU-gate multiply 43, flash
+  attention 41, PLE gate kernel 35, F32 to BF16 conversion 32, norms 35.
+  The measured sizes of the remaining fusions are a gate multiply that
+  writes the BF16 operand (about 14 ms on E4B, 6 on E2B, ids kept) and
+  the PLE gate on tensor cores (about 25 and 11, ids change). Together
+  they bring E4B level with llama.cpp and leave E2B about 7 ms behind;
+  the rest is the vendor GEMM, which the integer family does not beat.
+- **E4B at 31 tokens** (45 against 43 ms). 44.7 ms of GPU, 24.9 of it in
+  169 vendor GEMM launches at 0.15 ms each; the register tiles cost 0.28
+  to 0.53 ms on those shapes, so they do not replace them.
+- On A4B at 35 tokens the expert row kernels (37 ms) and the F32 router
+  projection (9.5 ms) are unchanged; the plane and block kernels are
+  slower than the row kernels below 128 routed rows.
 
 ## Not done
 
@@ -1358,10 +2775,20 @@ offsets).
   its views). It gives the live executor's token ids on E2B and E4B, and
   E2B's greedy text matches llama.cpp. On an M4 Max, back to back, E4B
   decodes at 79.1 to 80.1 tokens per second against 78.9 to 79.8 for the
-  executor; E2B at 139.4 and 139.1 against 146.5 and 148.1. Each E2B step
-  records about a thousand plan nodes and Metal does not relaunch frames,
-  so the executor keeps Gemma for now (`ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`
-  sends it to the pipeline).
+  executor. E2B was 5% behind at first (139 against 147). Both paths
+  encode one compute encoder of 143 scopes per step; the planned step
+  added a blit encoder for two small device copies (the final hidden row's
+  defensive snapshot and a 4-byte scalar). Small aligned copies inside an
+  open frame now run as a compute dispatch (`antfly_buffer_copy4`,
+  `ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY` restores the blit), so a
+  planned E2B step has no blit and the same GPU time per frame as the
+  executor. Alternating runs of 200 tokens still leave the planned step
+  0.4% to 1.9% behind (133.0 against 133.5 on one prompt, 136.8 against
+  139.4 on another), so the executor keeps Gemma for now. The planned step
+  is selected with `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1
+  ANTFLY_GPT_PLAIN_KV=1`; `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0` alone
+  does not send the CLI to the pipeline, because the automatic prepared
+  runtime still takes Gemma 4.
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42
@@ -1404,13 +2831,83 @@ offsets).
   prompt 19.3 -> 2.2 s and of 14.4k 238 -> 15.4 s (llama.cpp: about 0.9 and
   7.5 s). Prefill attention is still most of a long prompt; four query tiles
   sharing each K/V chunk were slower, so the per-chunk work is the limit.
-- **Servers.** A Metal server prefills Qwen3 through the compiled
-  whole-model runtime, whose KV is not in the paged pool, so planned steps
-  decline there (`NativeGenerationPipeline.compiledWholeModel`); with
-  `"mode": "eager"` requests take planned steps. The scheduler does not hand
-  the executor several sequences' decode steps in these runs, so the
-  batched planned step (`planned_batch.zig`, tested on native and Metal) is
-  not reached from the server.
+- **Servers.** The server chose Metal's live whole-model executor for every
+  model it supports, while the CLI keeps it for the families it is tuned for
+  (Gemma, Qwen3-VL, DeepSeek V4); both now ask
+  `metal_executor.liveExecutorServes`. The executor's KV is not in the
+  paged pool, so planned steps declined behind it, and a request sharing the
+  model (an execution lock) was also kept off the planned step. It now claims
+  the scheduler's decode turn for each step, as direct decode does. On an M4
+  Max with Qwen3-0.6B, four sequential 64-token server requests take 1.32 s
+  instead of 16.8 s, and four concurrent ones 1.30 s instead of 19.3 s, with
+  the same text; one 64-token request takes 0.35 s against 4.3 s. With
+  planned batching (`ANTFLY_INFERENCE_PLANNED_BATCH=0` turns it off),
+  concurrent Metal requests for a model a planned step serves are admitted
+  together: setup, steps and cleanup take
+  the model's step lane, and the scheduler hands several sequences' decode
+  steps to one planned forward (`planned_batch.zig`). They share one
+  session-owned `MetalCompute` (`getCoordinatedMetalComputeBackend`). A
+  request-built compute holds the shared provider for its life, so before
+  this the second concurrent request failed with `QueueFull`. It stays
+  alive between requests, and an ordinary request retires it while it is
+  idle. A batched step first ran slower than turn-taking (3.1 s against
+  1.6 s for four 85-token requests): its two to four rows fell to the
+  multi-row K-quant matrix kernels, 108 us a Q4_K projection against 8.6 us
+  for the row GEMV one row takes. On Metal the row GEMV description's grid
+  now carries the input row on its second axis, so up to
+  `row_gemv.batch_rows_max` (8) rows are one launch and each row gets the
+  bits it gets alone; a vocabulary head the row grid does not take runs as
+  one single-row launch a row. With the same text in every mode on an M4
+  Max:
+
+  | Concurrent requests | Turn-taking | Batched before | Batched |
+  | --- | --- | --- | --- |
+  | 1 | 0.34 s | 0.33 s | 0.33 s |
+  | 4 | 1.30–1.32 s | 2.82–2.89 s | 0.95–0.98 s |
+  | 8 | 2.60–2.63 s | 5.64–5.71 s | 1.92–1.94 s |
+
+  Planned batching is therefore on by default on Metal. A step still
+  launches attention once a sequence and takes at most four requests.
+
+  CUDA keeps its cooperative path by default; planned batching there is
+  opt-in (`ANTFLY_INFERENCE_PLANNED_BATCH_CUDA=1`). Steps of three or more
+  requests used to fail with `InvalidBatchDecodeState`: the admission cohort
+  a CUDA step borrows was written for the cooperative pair and capped at two
+  owners. A planned step now sizes the cohort by its rows, and the planned
+  lease keeps prefill chunks out of decode steps. A wide CUDA step also
+  changed greedy tokens (27 of 48 requests at 16 concurrent), because the
+  K-quant decode kernels are one-row and rows 2–4 take a different kernel
+  with different rounding. A planned CUDA step therefore runs its rows one
+  at a time (`ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE=1` keeps wide rows
+  for measurement), which is token-identical to the default at 1–16
+  requests. It is not faster: on Qwen3-0.6B Q4_K_M on a GB10 shared with a
+  training job it took 1.04 s against 0.79 s for one request and 17.6 s
+  against 12.0 s for 16. Making it the default needs multi-row K-quant
+  kernels that are row-identical to the one-row ones.
+
+  Three follow-ups were measured on the Q4_K_M GGUF and not kept. GPU time
+  for a step grows almost in proportion to its rows (6.6 ms for four rows,
+  12.1 ms for eight), so wider steps and fewer launches have little to give:
+
+  - A limit of eight requests a step is 8–9% slower at 8 and 16 requests
+    (1704 against 1584 ms, 3435 against 3149 ms). A step fills all eight
+    rows 39% of the time against 92% for four, and host time outside the GPU
+    is 2.8 ms a step against 0.7 ms.
+  - Reading back only the argmax ids of an all-greedy step is no faster than
+    reading the logits (1560 against 1524 ms at 8 requests).
+  - Decode attention is 14% of a step's GPU time, so one launch across
+    sequences was not built.
+
+  `ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY=1` prints each planned step's
+  wall time, GPU-busy time, rows and gap since the previous step.
+- **Requests after the first.** The pipeline keeps its plain-KV step
+  across requests and matched it by sequence id. A server makes a KV manager
+  per request, so ids repeat; the step is now keyed by the request's decode
+  state as well. A pipelined step also writes its run-ahead row into a page
+  the sequence reserved but has not appended. The device path accepted that
+  row, but a recording step's host write rejected it (`KvCapacityTooSmall`),
+  and on Metal the second server request with a different prompt failed. The
+  host write now admits reserved pages.
 - **TDT.** The device prediction network runs as a relaunched step where
   the backend can relaunch; on native and Metal it gives the host step
   loop's text, tokens and steps (Parakeet TDT 0.6B v3). The joint network
@@ -1441,7 +2938,45 @@ offsets).
   every request. Admitting unmirrored model weights to the provider cache
   broke slot reuse across weight handles in a unit test, and mirroring
   `linearTriple`'s slots would change CLIP, DeBERTa, CLAP and Florence's
-  numerics, so neither is done yet.
+  numerics, so neither is done at the shared `ensureDynamicLinearSlot`
+  default.
+  Mirroring `linearTriple` itself is now a rewrite
+  (`resident-linear-triple`, `rewrites.zig`), reached only through
+  `forConverted`'s rule set (plan-safe architectures; today just BERT), so
+  CLIP/DeBERTa/CLAP/Florence's eager `linearTriple` calls, and every
+  backend without `applyLinearQkv` (native), are untouched. The rewrite
+  engine previously declined any pattern whose output node carries further
+  results (`Node.extra`); it now allows that for the pattern's last node,
+  and a rewrite's `apply` fills the extra results in directly (K and V)
+  alongside the one it returns (Q). On an M4 Max Metal server, the same
+  32-text all-MiniLM-L6-v2 request now takes 10.4–10.6 ms planned against
+  7.6–7.9 ms eager (about 1.35x, down from 19.0–19.4 ms / 2.45x before this
+  rewrite, both measured on the same host). `ANTFLY_METAL_TRACE_SLOT_CACHE=1`
+  confirms all 36 per-layer slot preparations (Q, K, V, attention-output,
+  both FFN linears, across BERT's 6 layers) hit the provider cache from the
+  second request on. The remaining 1.35x is not a caching gap: with every
+  slot mirrored, `ANTFLY_INFERENCE_PLAN_STATS=1` still reports the same 66
+  nodes a forward always had (54 rewritten into slot calls, 12 generic:
+  the embedding lookups/add/layer-norm and one `segmentAttention` a layer),
+  so the rest is the plan interpreter's per-node overhead on those 12 nodes
+  plus the segment/rewrite bookkeeping itself, present whether or not a
+  node's weights are mirrored. Closing it further would mean covering the
+  embedding and attention nodes too, not more slot caching.
+  The embedding layer norm is now covered (`resident-layer-norm`: a bare
+  `layerNorm` through the backend's resident norm slot, where it was an
+  unmirrored call fetching gamma and beta every request), and
+  `ANTFLY_INFERENCE_PLAN_STATS=1` prints a per-op time table, which puts the
+  remaining 11 generic nodes at about 0.1 ms together. Embeddings are then
+  bit-identical to eager, but the latency did not move: 11.0-11.3 ms
+  planned against 7.7-7.9 ms eager with two warm servers taking alternate
+  requests, and 11.3 against 10.8 ms when each server is measured alone
+  (the eager server slows when it is not interleaved, the planned one does
+  not). BERT therefore stays off `plan_safe_architectures`. Listing it also
+  sent the classifier, extractor and raw hidden-state forwards through
+  `archRunImpl`'s plan wrapping, which leaked the plan guides of sessions
+  that are not closed through `close()` and broke a native admission
+  ordering test; a plan-safe default has to scope to the resident encoder
+  forward (`plannedResidentEncoder`) first.
 - **Regions.** Entries inside `VTable.regions` are not deferred. A forward
   that calls one under a plan reruns eagerly (`fallback`), or does not see
   it (`hidden`). The entries that only attribute work or pick a reduction

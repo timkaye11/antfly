@@ -2996,6 +2996,12 @@ const ArchSession = struct {
     generation_workspace: ?runtime.tier.memory.ReservedGenerationWorkspace = null,
     shared_cache_budget_floor: runtime.tier.cache.Budget = .{},
     backend_data: BackendData,
+    /// One Metal compute shared by cooperative (planned-batch) requests: a
+    /// request-built compute holds the shared provider for its life, so
+    /// concurrent requests borrow this one. The model's step lane serializes
+    /// acquisition, release and every operation on it.
+    cooperative_metal: ?ops.ComputeBackend = null,
+    cooperative_metal_users: usize = 0,
     /// Optional Io for parallel GEMM dispatch via lib/linalg's Io variants.
     /// Set by `attachIo` (called from SessionManager when its `io` field is
     /// non-null).  Threaded through `makeComputeBackend` to NativeCompute
@@ -5312,6 +5318,7 @@ fn acquireComputeBackendForRequest(session: Session, allocator: std.mem.Allocato
     if (session.compute_backend_provider != null) return session.acquireComputeBackend(allocator, options);
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (comptime build_options.enable_metal) try retireIdleCooperativeMetal(self);
     var cb = try makeComputeBackend(self, allocator, options.run_budget);
     cb.session_projector = getSessionProjector(session);
     const scoped_cleanup = options.cleanup.boundary != null or options.cleanup.operation != null or options.cleanup.outside_execution;
@@ -5650,6 +5657,8 @@ pub const WhisperNativeDecoder = struct {
     }
 
     pub fn deinit(self: *WhisperNativeDecoder) void {
+        var trace = whisper_arch.SetupTrace.begin();
+        defer trace.mark("teardown");
         // The plan owns none of the cache: it only held foreign handles.
         if (self.plan) |plan| {
             if (plan_mod.stats_requested()) plan_mod.logStats(plan);
@@ -6216,11 +6225,13 @@ fn prepareColdWhisperPhases(session: Session, allocator: std.mem.Allocator, cont
 
 fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, data: *const anyopaque, domain: ?*const @import("../runtime/tier/admission_domain.zig").Pin, current: @import("cleanup_context.zig").Context, construction_epoch: *const @import("retirement_sink.zig").Epoch, initial_rows: ?usize) !bool {
     const metadata = self.metadata;
+    var trace = whisper_arch.SetupTrace.begin();
     self.cb = if (encoder == .shared_provider)
         try acquireResidentIncrementalCompute(session, allocator, control, encoder.shared_provider.backend, true, current, &self.borrowed_operation)
     else
         try getComputeBackendWithControl(session, allocator, control);
     const cb = &self.cb.?.backend;
+    trace.mark("cold.acquire_compute");
     if (!@import("dense_decoder_backend.zig").available(cb)) return false;
     var kv_only = try geometry.cacheAmounts(cb);
     const expected = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = geometry.known_metadata_bytes, .host_kv_bytes = if (cb.kind() == .native) kv_only.host_kv_bytes else 0, .backend_kv_bytes = if (cb.kind() == .cuda or cb.kind() == .metal) kv_only.backend_kv_bytes else 0 };
@@ -6241,9 +6252,12 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
         .shared_provider => |source| source.value,
         .host, .logical, .peer => unreachable,
     };
+    trace.mark("cold.encoder_input");
     self.weights = try whisper_arch.PreparedDecoderWeights.initWithSource(cb, metadata.allocator(), config, true, .{ .expected_data = data, .domain = domain });
     if (cb.kind() == .native) try NativeCompute.stampHeldF32WeightSources(cb, data, self.weights.?.fetcher.handles.items);
+    trace.mark("cold.weights");
     if (cb.kind() == .metal and !try self.weights.?.prepareMetalSchedulePayload(cb, data, config)) return false;
+    trace.mark("cold.schedule_payload");
     const schedule = @import("dense_decoder_schedule.zig");
     const arch: *ArchSession = @ptrCast(@alignCast(session.ptr));
     const source = (try whisper_arch.PreparedSingleToken.specSource(cb, data, config, geometry.encoder_rows, &self.weights.?, 1, false)) orelse return false;
@@ -6274,7 +6288,9 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
         }
         if (preparation.cached == null) preparation.shared = try @import("cold_metadata.zig").Shared.create(arch.allocator, metadata);
     }
+    trace.mark("cold.select_definition");
     self.cache_permit = try incrementalCachePermitForAmounts(session, base, kv_only);
+    trace.mark("cold.cache_permit");
     if (session.run_admission != null) {
         if (self.cache_permit) |*cache| try metadata.setHeldPermitsReplacingPending(&.{ base, cache }) else try metadata.setHeldPermitsReplacingPending(&.{base});
     }
@@ -6288,6 +6304,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
         if (err == error.OutOfMemory) if (preparation.shared) |shared| return shared.admissionError() orelse err;
         return err;
     }) orelse return false;
+    trace.mark("cold.program_init");
     const definition = self.program.?.schedule.definition;
     if (preparation.cached == null) if (definition.shared) |shared| {
         try shared.sealBeforeExecution();
@@ -6310,6 +6327,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
         try initial.schedule.setHostWorkspaceAllocator(allocator);
     }
     try self.program.?.schedule.setHostWorkspaceAllocator(allocator);
+    trace.mark("cold.initial_phase");
     var requirements = @import("prepared_storage_admission.zig").Builder{ .allocator = metadata.allocator() };
     defer requirements.deinit();
     if (session.run_admission) |policy| {
@@ -6330,8 +6348,10 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
         try self.bank_permit.?.prepareDeclaredPhysicalStorageBeforeExecution(requirements.items());
         try self.bank_permit.?.bindPhysicalCleanupEpoch(construction_epoch);
     }
+    trace.mark("cold.bank_permit");
     const capability = if (self.bank_permit) |*permit| try permit.declaredProgramStorageCapability(construction_epoch) else null;
     try self.program.?.prepareInto(capability, current);
+    trace.mark("cold.prepare_into");
     // Construction C owns no numerical work. It ends before the real receiver
     // binds a fresh B to this already materialized Frame under its Model gate.
     try metadata.sealBeforeExecution();
@@ -6462,6 +6482,7 @@ fn optionalColdNativeWhisper(session: Session, allocator: std.mem.Allocator, con
 
 fn finishColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, cold: *ColdNativeWhisper, config: whisper_mod.Config, rows: usize, base: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, source_resources: ?Session.ModelLifetime.ResourcePin, cleanup: *const ReceiverCleanup, copied_bytes: ?*?usize) !WhisperNativeDecoder {
     if (control) |active| try active.check();
+    var trace = whisper_arch.SetupTrace.begin();
     const data = denseWhisperPreparationModelData(session) orelse return error.ForeignNativeWeightModel;
     if (cold.program.?.source_data != data) return error.ForeignNativeWeightModel;
     if (session.backend() == .native) {
@@ -6471,6 +6492,7 @@ fn finishColdNativeWhisper(session: Session, allocator: std.mem.Allocator, contr
         var name: [256]u8 = undefined;
         for (0..source.len()) |index| _ = try source.at(index, &name);
     }
+    trace.mark("finish.revalidate_sources");
     if (cold.borrowed_operation) {
         const token = cold.cb.?.backend.operationToken() orelse return error.BackendOperationUnavailable;
         var source_epoch = (try token.retainCleanupEpoch()) orelse return error.MissingCurrentCleanupEpoch;
@@ -6480,7 +6502,9 @@ fn finishColdNativeWhisper(session: Session, allocator: std.mem.Allocator, contr
         try bindOwnedDecoderCleanup(&cold.cb.?.backend, cleanup.boundary());
         try cold.program.?.beginExecution(.{ .boundary = cleanup.boundary() });
     }
+    trace.mark("finish.begin_execution");
     const cache = try whisper_arch.DecodeCache.initPrepared(&cold.cb.?.backend, cold.metadata.allocator(), config, cold.encoder.?, rows, &cold.weights.?, &cold.program);
+    trace.mark("finish.cross_kv");
     cold.weights.?.deinit();
     cold.weights = null;
     const cb = cold.cb.?;
@@ -7404,6 +7428,40 @@ pub fn getCoordinatedCudaComputeBackend(session: Session, budget: *runtime.tier.
     } else return error.CudaNotEnabled;
 }
 
+/// The cooperative requests' shared Metal compute. Callers hold the model's
+/// step lane and pair this with `releaseCoordinatedMetalComputeBackend`.
+pub fn getCoordinatedMetalComputeBackend(session: Session) !ops.ComputeBackend {
+    if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+    if (session.vtable != &arch_vtable) return error.NotArchSession;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.backend_type != .metal) return error.MetalNotEnabled;
+    if (self.cooperative_metal == null) self.cooperative_metal = try makeMetalHostedComputeBackend(self, self.allocator, null);
+    const compute: *metal_compute_mod.MetalCompute = @ptrCast(@alignCast(self.cooperative_metal.?.ptr));
+    var cb = compute.computeBackend();
+    cb.session_projector = getSessionProjector(session);
+    try @import("../backends/compute_factory.zig").beginRequest(session, &cb);
+    self.cooperative_metal_users += 1;
+    return cb;
+}
+
+/// The shared compute outlives its requests (building one costs seconds of
+/// weight preparation); an ordinary request retires it while idle.
+pub fn releaseCoordinatedMetalComputeBackend(session: Session) void {
+    if (comptime !build_options.enable_metal) return;
+    if (session.vtable != &arch_vtable) return;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.cooperative_metal_users != 0) self.cooperative_metal_users -= 1;
+}
+
+/// A request-built compute needs the shared provider the cooperative compute
+/// holds: retire it when no cooperative request uses it.
+fn retireIdleCooperativeMetal(self: *ArchSession) !void {
+    if (self.cooperative_metal == null) return;
+    if (self.cooperative_metal_users != 0) return error.QueueFull;
+    self.cooperative_metal.?.deinit();
+    self.cooperative_metal = null;
+}
+
 pub fn getGenericEncoderArchConfig(session: Session) !GenericEncoderArchConfig {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -7866,6 +7924,9 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     const slots = try owner.allocator.alloc([3]usize, config.decoder_layers);
     defer owner.allocator.free(slots);
     const published = try whisper_arch.PreparedDecoderWeights.prepareModelQkvSlots(&receiver.backend, owner.allocator, config.d_model, slots);
+    if (!platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS"))
+        _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
+    _ = try whisper_arch.prepareModelEncoderSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
     const requests = try owner.allocator.alloc(@import("../backends/dense_projection_pack.zig").Request, published);
     defer owner.allocator.free(requests);
@@ -11066,6 +11127,8 @@ fn cudaCloseRequiresOwnerEmpty(lifetime: *const Session.ModelLifetime, current: 
 
 fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig").Context) void {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
+    if (self.cooperative_metal) |*owned| owned.deinit();
+    self.cooperative_metal = null;
     if (self.backend_type == .metal) {
         if (comptime build_options.enable_metal)
             metal_compute_mod.validateSharedNativeProviderWorkspaceRetirement(gpuBackendData(self), current) catch platform.inference_process_supervisor.restartWorker();

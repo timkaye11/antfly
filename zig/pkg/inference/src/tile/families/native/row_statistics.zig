@@ -171,12 +171,6 @@ pub const bf16_narrow_exports = struct {
 };
 
 const CudaShuffle = @import("antfly_tile").native_statistics.CudaShuffle;
-pub const cuda_masked_cross_entropy = struct {
-    const loop = "    for (int offset = 16; offset; offset >>= 1) ";
-    pub const source_0 = (CudaShuffle{ .value = "peak", .loop = loop, .operation = .maximum }).native();
-    pub const source_1 = (CudaShuffle{ .value = "sum", .loop = loop, .operation = .sum }).native() ++
-        (CudaShuffle{ .value = "gap", .loop = loop, .operation = .sum }).native();
-};
 pub const cuda_relative_shuffle = struct {
     pub const source_0 = (CudaShuffle{ .value = "maximum", .loop = "for(int offset=16;offset>0;offset>>=1)", .operation = .maximum }).native();
     pub const source_1 = (CudaShuffle{ .value = "denominator", .loop = "for(int offset=16;offset>0;offset>>=1)", .operation = .sum, .add = "__fadd_rn" }).native();

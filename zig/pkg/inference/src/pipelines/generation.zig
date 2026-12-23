@@ -46,6 +46,7 @@ const backends = @import("../backends/backends.zig");
 const decoder_tail_runtime = @import("../backends/decoder_tail_runtime.zig");
 const runtime = @import("../runtime/root.zig");
 const session_factory = @import("../architectures/session_factory.zig");
+const metal_runtime_mod = @import("../backends/metal_runtime.zig");
 const jinja = @import("jinja");
 const grammar_mod = @import("grammar.zig");
 const gemma3_mm = @import("gemma3_multimodal.zig");
@@ -2564,6 +2565,9 @@ const PlainKvDecode = struct {
     plan: *plan_mod.PlanCompute,
     /// The paged sequence the views stand for.
     sequence_id: runtime.kv.manager.SequenceId,
+    /// The request's decode state (`batchIdentity`): a server makes a KV
+    /// manager per request, so sequence ids repeat across requests.
+    owner: u64 = 0,
     /// A greedy step submitted ahead of its caller (`plainKvPipelinedStep`).
     pending: ?Pending = null,
     /// The token slot the next pipelined step stages into.
@@ -3598,7 +3602,9 @@ pub const NativeGenerationPipeline = struct {
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
-        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled())
+        // Batched planned steps write rows at each sequence's own position
+        // too, so scheduled requests reserve ahead like a lone planned step.
+        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled() or (self.plannedStepServes() and self.execution_lock != null and self.scheduler_lease != null))
             platform.env.getenvUsize("ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS") orelse self.cb.traits().planned_step_reserve_tokens
         else
             0;
@@ -3634,6 +3640,8 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_incomplete: pipeline={d}\n", .{@intFromPtr(self)});
         };
         if (native_checkpoint) try decoder_checkpoint.validateAppendCapacity(seq_len, max_tokens);
+        var prefill_parallel_rows = false;
+        errdefer if (prefill_parallel_rows) self.cb.decoderRuntimeSetParallelRowKernels(false);
         // Qwen3 text prompts take Metal's chunked flash prefill and its
         // multi-row Q4_K/Q6_K matrix kernels: release runs at 3.6k and 14.4k
         // tokens kept the tokens and prefilled several times faster.
@@ -3642,6 +3650,11 @@ pub const NativeGenerationPipeline = struct {
             if (self.gpt_config.family == .qwen3 and Metal.owns(&self.cb)) {
                 _ = Metal.setPrefillSgAttention(&self.cb, true);
                 _ = Metal.setHighRowQuantMatmul(&self.cb, true);
+                // Prefill's many-row RMS norm takes the SIMD-group
+                // reduction (`norm.RowRmsSchedule`); decode keeps its own
+                // row policy, so the request ends when prefill does.
+                prefill_parallel_rows = true;
+                self.cb.decoderRuntimeSetParallelRowKernels(true);
             }
         }
         debugGenerationStage(
@@ -3672,6 +3685,13 @@ pub const NativeGenerationPipeline = struct {
         };
         const prefill_started_at = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else std.Io.Timestamp.zero;
         if (self.failure_trace) |trace| trace.mark(.prefill);
+        // ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY: device-busy time and command
+        // buffer count of this prefill against its wall time.
+        const trace_prefill_gpu_busy = comptime build_options.enable_metal;
+        var prefill_gpu_busy_snapshot_before: [if (trace_prefill_gpu_busy) metal_runtime_mod.metal_telemetry_count else 0]u64 = undefined;
+        if (trace_prefill_gpu_busy and getenvBool("ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY")) {
+            metal_runtime_mod.antfly_metal_telemetry_snapshot(&prefill_gpu_busy_snapshot_before);
+        }
         if (runtime_prepared) {
             debugGenerationStage(
                 "prepared compiled generation runtime prompt_token_count={d} token_hint={d}",
@@ -3744,6 +3764,10 @@ pub const NativeGenerationPipeline = struct {
             try self.executePreparedMultimodalPrefill(prepared, seq_len, decode_state, capture_mtp_prefill_hidden, config)
         else
             try self.executePrefill(prefill_ids, seq_len, cached_prompt_tokens, decode_state, config, allow_prefill_greedy_token, capture_mtp_prefill_hidden);
+        if (prefill_parallel_rows) {
+            self.cb.decoderRuntimeSetParallelRowKernels(false);
+            prefill_parallel_rows = false;
+        }
         if (self.compiled_decoder) |decoder| {
             self.resident_prefill_steps = decoder.prefill_steps;
             self.resident_prefill_head_skips = decoder.prefill_head_skips;
@@ -3757,6 +3781,20 @@ pub const NativeGenerationPipeline = struct {
         const prefill_last_hidden = prefill_output.last_hidden;
         const prefill_last_hidden_rows = prefill_output.last_hidden_rows;
         const finished_prefill_at = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else std.Io.Timestamp.zero;
+        if (trace_prefill_gpu_busy and getenvBool("ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY")) {
+            var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
+            metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
+            std.debug.print(
+                "metal_prefill_gpu_busy: wall_ms={d} gpu_busy_ms={d} command_buffers_completed={d} command_buffers_failed={d} gpu_timestamp_missing={d}\n",
+                .{
+                    timestampDurationMillis(prefill_started_at, finished_prefill_at),
+                    @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_ms),
+                    after[metal_runtime_mod.metal_telemetry_command_completed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_completed_index],
+                    after[metal_runtime_mod.metal_telemetry_command_failed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_failed_index],
+                    after[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index],
+                },
+            );
+        }
         if (self.failure_trace) |trace| trace.mark(.decode);
         if (self.memory_trace_plan) |plan| if (self.session) |session|
             session_factory.traceCudaMemoryPhase(session, std.hash.Wyhash.hash(0, self.model_dir orelse ""), .decode, plan);
@@ -5420,6 +5458,11 @@ pub const NativeGenerationPipeline = struct {
         // whole-model prefill does not fill (that runtime keeps its own).
         const plain_kv = self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
             decode_state.sequence_id != null and decode_state.pool_id != null;
+        if (plan_mod.stats_requested()) std.log.info("plain kv: decode {s} (serves={} enabled={} whole_model={} paged={} lock={} scheduler={} lease={} io={})", .{
+            if (plain_kv) "planned" else "unplanned",                                                              self.plannedStepServes(),    self.plainKvEnabled(),  self.compiledWholeModel(),
+            decode_state.kv_manager != null and decode_state.sequence_id != null and decode_state.pool_id != null, self.execution_lock != null, self.scheduler != null, self.scheduler_lease != null,
+            self.io != null,
+        });
         if (!plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
             if (try self.standardDecodeCudaPendingTokenReadback(
                 token_ids,
@@ -5590,6 +5633,11 @@ pub const NativeGenerationPipeline = struct {
                     }
 
                     if (plain_kv and plainKvStepServes(decode_state, seq_len.*)) {
+                        // A shared model's step runs in this request's turn.
+                        if (self.execution_lock != null and !direct_decode_turn_acquired) {
+                            try self.scheduler.?.awaitTurnControlled(self.scheduler_lease.?, .decode, self.io.?, self.execution_control);
+                            direct_decode_turn_acquired = true;
+                        }
                         const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
                         defer phase_timer.finish();
                         // A greedy step picks its token on the device and reads
@@ -6322,7 +6370,8 @@ pub const NativeGenerationPipeline = struct {
         const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
         // The prefill already filled this sequence's paged KV; a new
         // sequence makes new views.
-        if (self.plain_kv) |plain| if (plain.sequence_id != sequence_id) {
+        const owner = graph_mod.decode_state_runtime.batchIdentity(decode_state);
+        if (self.plain_kv) |plain| if (plain.sequence_id != sequence_id or plain.owner != owner) {
             // The earlier sequence's decode state may be gone: drop its
             // recurrent slots rather than write them back.
             plain.drain(&self.cb);
@@ -6339,7 +6388,7 @@ pub const NativeGenerationPipeline = struct {
             errdefer cache.deinit(&self.cb);
             var options = plan_mod.optionsFor(&self.cb);
             options.adopt_foreign = true;
-            made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id };
+            made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id, .owner = owner };
             self.plain_kv = made;
             if (plan_mod.stats_requested()) std.log.info("plain kv: sequence {d} at {d} tokens, reserving {d} ahead, {d} blocks with reservations", .{
                 sequence_id, decode_state.total_tokens, decode_state.kv_reserve_ahead_tokens, manager.logicalBlocksWithReservationsCount(sequence_id) catch 0,
@@ -6354,9 +6403,8 @@ pub const NativeGenerationPipeline = struct {
         }
         // A recurrent model's pipelined steps run at a tenth of its ordinary
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
-        // takes those unless `ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE=1`.
-        const recurrent_pipeline = plain.recurrent == null or platform.env.getenvBool("ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE");
-        if (greedy and recurrent_pipeline and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
+        // takes those.
+        if (greedy and plain.recurrent == null and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
                 if (plain.recurrent) |*state| state.committed = ids.len;
                 return .{ .token = token };
@@ -8000,8 +8048,15 @@ pub const NativeGenerationPipeline = struct {
         return self.compiled_partition_backend != null and self.compiled_attachment_target == .whole_model and self.graph_cache != null;
     }
 
+    /// A request that shares the model takes the planned step only where it
+    /// can claim the scheduler's decode turn for each step: on Metal, whose
+    /// server requests otherwise decode eagerly (about 13 against 357 tok/s
+    /// on Qwen3-0.6B). CUDA's shared requests keep one numeric path while
+    /// peers come and go (cooperative decode).
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
-        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.execution_lock == null);
+        const turn_taking = self.execution_lock == null or
+            (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking);
     }
 
     /// Whether this model decodes through planned steps by default. Gemma 4's

@@ -3588,7 +3588,7 @@ pub fn targetGeometry(cfg: Config, width: usize, height: usize, limits: Limits) 
     return targetGeometryForLayout(cfg.patch_size, cfg.spatial_merge, width, height, limits);
 }
 
-fn targetGeometryForLayout(
+pub fn targetGeometryForLayout(
     patch_size: usize,
     spatial_merge: usize,
     width: usize,

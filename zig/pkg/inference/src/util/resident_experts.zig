@@ -54,16 +54,52 @@ pub fn fastPathFor(resident: bool) bool {
     );
 }
 
-pub fn featureFor(
-    resident: bool,
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return featureForValues(
-        fastPathFor(resident),
-        cachedEnvBool(enable_name),
-        cachedEnvBool(disable_name),
-    );
+/// A named property of the resident expert schedule: on for the model with
+/// every expert resident, unless `ANTFLY_A4B_SCHEDULE_OFF` (a comma-separated
+/// list, read once) names it. The Metal C runtime reads the same list.
+pub fn featureFor(resident: bool, comptime property: []const u8) bool {
+    return fastPathFor(resident) and !scheduleOff(property);
+}
+
+pub fn scheduleOff(comptime property: []const u8) bool {
+    const slot = scheduleOffSlot(property);
+    if (slot.*) |value| return value;
+    const value = listNames(platform.env.getenv("ANTFLY_A4B_SCHEDULE_OFF") orelse "", property);
+    slot.* = value;
+    return value;
+}
+
+/// One cached answer per property. The container must name the property: a
+/// type that captures nothing is the same type in every instantiation, and
+/// its variable would hand the first property's answer to all the others.
+fn scheduleOffSlot(comptime property: []const u8) *?bool {
+    const Cache = struct {
+        const name = property;
+        var value: ?bool = null;
+    };
+    return &Cache.value;
+}
+
+test "each schedule property caches its own answer" {
+    const first = scheduleOffSlot("test_property_one");
+    const second = scheduleOffSlot("test_property_two");
+    try std.testing.expect(first != second);
+    try std.testing.expect(first == scheduleOffSlot("test_property_one"));
+    first.* = true;
+    try std.testing.expect(second.* == null);
+    first.* = null;
+}
+
+fn listNames(list: []const u8, property: []const u8) bool {
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |name| if (std.mem.eql(u8, std.mem.trim(u8, name, " "), property)) return true;
+    return false;
+}
+
+test "schedule-off list matches whole property names" {
+    try std.testing.expect(listNames("fused_gate_up,shared_ffn_fusion", "shared_ffn_fusion"));
+    try std.testing.expect(!listNames("fused_gate_up_x", "fused_gate_up"));
+    try std.testing.expect(!listNames("", "fused_gate_up"));
 }
 
 test "A4B high-memory feature flags preserve disable precedence" {

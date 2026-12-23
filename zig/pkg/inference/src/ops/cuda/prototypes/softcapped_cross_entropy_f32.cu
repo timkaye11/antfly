@@ -167,9 +167,7 @@ extern "C" __global__ void antfly_masked_dense_cross_entropy_warp_f32(
     float peak = -INFINITY;
     for (unsigned i = lane; i < width; i += 32)
         if (targets[row + i] >= 0) peak = fmaxf(peak, logits[row + i]);
-    // tile-codegen:begin statistics.masked_cross_entropy.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     for (int offset = 16; offset; offset >>= 1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,offset));
-// tile-codegen:end statistics.masked_cross_entropy.0 family
 
     double sum = 0, gap = 0;
     for (unsigned i = lane; i < width; i += 32) {
@@ -180,10 +178,8 @@ extern "C" __global__ void antfly_masked_dense_cross_entropy_warp_f32(
             gap += target * (peak - x);
         }
     }
-    // tile-codegen:begin statistics.masked_cross_entropy.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     for (int offset = 16; offset; offset >>= 1) sum+=__shfl_xor_sync(0xffffffffu,sum,offset);
     for (int offset = 16; offset; offset >>= 1) gap+=__shfl_xor_sync(0xffffffffu,gap,offset);
-// tile-codegen:end statistics.masked_cross_entropy.1 family
     if (lane == 0) losses[blockIdx.x] = gap / temperature + log(sum);
     for (unsigned i = lane; i < width; i += 32) {
         const double target = targets[row + i];

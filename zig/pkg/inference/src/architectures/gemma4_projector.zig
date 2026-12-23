@@ -995,6 +995,12 @@ pub const ProjectorStore = struct {
     /// Scalar clamp bounds per linear prefix, resolved on first use.
     clamp_specs: std.StringHashMapUnmanaged(ClampSpec) = .empty,
     clamp_mutex: std.atomic.Mutex = .unlocked,
+    /// Set by a model that keeps this store open for its lifetime: BF16
+    /// matrices are bound in place under one source identity each, so the
+    /// backend keeps their prepared linear slots between requests instead of
+    /// copying and preparing every matrix again for each media request.
+    provider_slot_sources: bool = false,
+    source_identities: std.StringHashMapUnmanaged(u64) = .empty,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const gguf = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
@@ -1016,6 +1022,9 @@ pub const ProjectorStore = struct {
         var it = self.clamp_specs.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.clamp_specs.deinit(allocator);
+        var sources = self.source_identities.keyIterator();
+        while (sources.next()) |key| allocator.free(key.*);
+        self.source_identities.deinit(allocator);
         if (self.owns_gguf) self.gguf.tensorStore().deinit();
         allocator.free(self.path);
         allocator.destroy(self);
@@ -1028,6 +1037,20 @@ pub const ProjectorStore = struct {
         const owned_path = try allocator.dupe(u8, path);
         self.* = .{ .allocator = allocator, .path = owned_path, .gguf = source, .owns_gguf = false, .cache_identity = next_projector_cache_identity.fetchAdd(1, .monotonic) };
         return self;
+    }
+
+    /// The identity every request binds `name` under; null when this store's
+    /// matrices are loaded per request.
+    fn sourceIdentity(self: *ProjectorStore, name: []const u8) !?u64 {
+        if (!self.provider_slot_sources) return null;
+        platform.sync.lockYielding(&self.clamp_mutex);
+        defer self.clamp_mutex.unlock();
+        if (self.source_identities.get(name)) |identity| return identity;
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        const identity = @import("../execution/source_identity.zig").next();
+        try self.source_identities.put(self.allocator, key, identity);
+        return identity;
     }
 
     /// Cached scalar clamp bounds for `prefix`; null when the bounds are not
@@ -1174,6 +1197,7 @@ const ProjectorWeights = struct {
             return error.InvalidTensorShape;
         }
         if (try self.cudaCachedWeight(tensor_name, .{ in_dim, out_dim })) |weight| return weight;
+        if (try self.sourceBoundLinear(tensor_name, in_dim, out_dim)) |weight| return weight;
         if (self.gguf) |gguf| {
             var layout: [64]u8 = undefined;
             const compact = self.cb.kind() == .cuda and (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_COMPACT_PROJECTOR") or
@@ -1189,6 +1213,25 @@ const ProjectorWeights = struct {
         errdefer self.cb.free(tensor);
         if (!(try self.cb.tensorShapeMatches(tensor, &.{ @intCast(out_dim), @intCast(in_dim) }) orelse false)) return error.InvalidTensorShape;
         return tensor;
+    }
+
+    /// The tower matrix `loadProjectorLinearWeight` would copy, bound in place
+    /// under the model-owned store's identity for it.
+    fn sourceBoundLinear(self: *ProjectorWeights, name: []const u8, in_dim: usize, out_dim: usize) !?CT {
+        if (comptime !@import("build_options").enable_metal) return null;
+        const owner = self.owner orelse return null;
+        const gguf = self.gguf orelse return null;
+        if (self.cb.kind() != .metal or !owner.provider_slot_sources or owner.gguf != gguf) return null;
+        if (!std.mem.startsWith(u8, name, "v.") and !std.mem.eql(u8, name, "mm.input_projection.weight")) return null;
+        const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+        if (!Metal.acceptsEmbeddingStage(self.cb)) return null;
+        const tensors = gguf.tensorStore();
+        var ref = try tensors.describeTensor(self.allocator, name);
+        defer ref.deinit(self.allocator);
+        const mapped = tensors.mappedGgufDense(&ref) orelse return null;
+        if (mapped.dtype != .bf16 or !std.mem.eql(u64, mapped.dimensions, &.{ in_dim, out_dim })) return null;
+        const identity = (try owner.sourceIdentity(name)) orelse return null;
+        return try Metal.bindSourceBf16Matrix(self.cb, mapped.payload, out_dim, in_dim, identity);
     }
 
     fn compactBf16Projection(self: *ProjectorWeights, input: CT, name: []const u8, rows: usize, in_dim: usize, out_dim: usize) !?CT {
@@ -2589,6 +2632,16 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     }
     audioProfileMark(.features);
 
+    // Its projections take the MPP tensor-op tiles, as the vision tower's do
+    // (ANTFLY_METAL_GEMMA4_AUDIO_MPP=0 keeps the SIMD-group BF16 kernels).
+    const audio_mpp = if (comptime @import("build_options").enable_metal)
+        audio_row_norm and !std.mem.eql(u8, platform.env.getenv("ANTFLY_METAL_GEMMA4_AUDIO_MPP") orelse "", "0") and Metal.setVisionMppProjections(cb, true)
+    else
+        false;
+    defer if (comptime @import("build_options").enable_metal) if (audio_mpp) {
+        _ = Metal.setVisionMppProjections(cb, false);
+    };
+
     // From the conv stack to the output projection every op runs on device
     // over device-resident inputs: keep them in one Metal frame so the
     // runtime submits once instead of committing and waiting after every
@@ -2701,6 +2754,9 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
         cb.free(hidden);
         hidden = next;
         layer = end;
+        // One frame holds the whole encoder: stream each layer so the device
+        // starts while the host encodes the next.
+        if (!cohort and frame.owns) cb.decoderRuntimeStreamFrame();
         if (cohort and frame.owns and (layer % frame_plan.layers == 0 or layer == cfg.block_count)) {
             if (pipelined) {
                 try frame.submitWithActivationViews(&pending);
@@ -7798,6 +7854,35 @@ fn patchEmbedBatchTensor(
         return sourcePatchProjection(cb, cfg, input, w, geometry, batch);
     }
 
+    // A convolution whose stride is its kernel is one product over patch
+    // rows: the rows are gathered on the host in the weight's [C, Y, X] order
+    // and take the dense projection kernels instead of the per-output
+    // convolution (2,430 patches: about 1 ms against 13 to 19 on an M4 Max).
+    // ANTFLY_GEMMA4_PATCH_EMBED_CONV=1 keeps the convolution.
+    if (cb.kind() == .metal and cb.vtable.reshapeOp != null and !platform.env.getenvBool("ANTFLY_GEMMA4_PATCH_EMBED_CONV")) {
+        const patch = cfg.patch_size;
+        const dim = patch * patch * 3;
+        const count = batch * geometry.grid_x * geometry.grid_y;
+        const rows = try allocator.alloc(f32, count * dim);
+        defer allocator.free(rows);
+        const plane = geometry.height * geometry.width;
+        for (0..batch) |b| for (0..geometry.grid_y) |gy| for (0..geometry.grid_x) |gx| {
+            const row = rows[((b * geometry.grid_y + gy) * geometry.grid_x + gx) * dim ..][0..dim];
+            for (0..3) |c| for (0..patch) |py| {
+                const source = pixel_values[(b * 3 + c) * plane + (gy * patch + py) * geometry.width + gx * patch ..][0..patch];
+                for (row[(c * patch + py) * patch ..][0..patch], source) |*out, value| out.* = 2.0 * (value - 0.5);
+            };
+        };
+        const input = try deviceResidentFromFloat32(cb, rows, &.{ @intCast(count), @intCast(dim) });
+        defer cb.free(input);
+        const raw = try store.cachedWeightCt("v.patch_embd.weight");
+        if ((try cb.tensorShapeMatches(raw, &.{ @intCast(cfg.vision_hidden), 3, @intCast(patch), @intCast(patch) })) orelse false) {
+            const weight = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(dim) });
+            defer cb.free(weight);
+            return cb.linearNoBias(input, weight, count, dim, cfg.vision_hidden);
+        }
+    }
+
     const scaled_pixels = try allocator.dupe(f32, pixel_values);
     defer allocator.free(scaled_pixels);
     for (scaled_pixels) |*value| value.* = 2.0 * (value.* - 0.5);
@@ -8160,7 +8245,9 @@ fn encoderBlockBatch(
 
     // One owned command frame per vision layer amortizes dispatch/wait costs.
     // Existing active-frame owners retain their boundary. Runtime frame leases
-    // keep freed producer buffers alive until completion or cancellation.
+    // keep freed producer buffers alive until completion or cancellation. The
+    // frame streams at each phase, so the device starts on the layer while
+    // the host encodes the rest of it.
     var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and !store.metalDiffusionSource() and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES"));
     defer frame.deinit();
@@ -8171,6 +8258,7 @@ fn encoderBlockBatch(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_norm", normed1);
 
     try profile.phase(cb, "attention_pre_norm");
+    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const attn = try selfAttentionBatch(cb, allocator, store, cfg, normed1, geometry, layer, &buf, batch, &profile, rotary);
     defer cb.free(attn);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_out", attn);
@@ -8183,10 +8271,12 @@ fn encoderBlockBatch(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_norm", normed2);
 
     try profile.phase(cb, "attention_post_norm_residual");
+    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const ffn = try feedForward(cb, allocator, store, cfg, normed2, total, layer, &buf);
     defer cb.free(ffn);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_out", ffn);
     try profile.phase(cb, "ffn");
+    if (frame.owns) cb.decoderRuntimeStreamFrame();
     const res2 = try visionNorm(cb, cfg, store, ffn, res1, layer * 4 + 3);
     errdefer cb.free(res2);
     try profile.phase(cb, "ffn_post_norm_residual");
@@ -9457,6 +9547,16 @@ fn loadProjectorLinearWeight(
                     const use_projector_weight = compute.gemma4.e4b_sm89_qualified or compute.gemma4.projector_precision != .standard or compute.gemma4.projector_lossless_f16;
                     if (use_projector_weight and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_COMPACT", true))
                         return compute.uploadProjectorWeight(&loaded.tensor);
+                    // The resident A4B tower's linears take the vendor GEMM on the
+                    // stored 16-bit weights instead of a widened F32 copy.
+                    if (std.mem.startsWith(u8, name, "v.blk.") and platform.env.getenvBoolDefault(
+                        "ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_COMPACT_WEIGHTS",
+                        @import("../ops/cuda/families/gemma4/compute.zig").residentA4bHd72VisionDefaults(compute),
+                    )) {
+                        const kept = try compute.uploadProjectorWeight(&loaded.tensor);
+                        @import("../ops/cuda/cuda_compute.zig").tensorFromCt(kept).gemma4_projector_weight = false;
+                        return kept;
+                    }
                     return if (compact) compute.uploadProjectorMatrix16(&loaded.tensor) else compute.upload16BitAsF32(&loaded.tensor);
                 }
                 if (rows == in_dim and cols == out_dim) {
@@ -11082,10 +11182,20 @@ fn populateVisionViewLifetimeWeights(store: *@import("../ops/native_compute.zig"
     }
 }
 
-fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void {
+fn checkVisionViewLifetimeEncoderTile(cb: ComputeBackend, reference: ComputeBackend) !void {
+    try checkVisionViewLifetime(cb, reference, .encoder_tile);
+}
+
+fn checkVisionViewLifetimeVendorMatrix(cb: ComputeBackend, reference: ComputeBackend) !void {
+    try checkVisionViewLifetime(cb, reference, .vendor_matrix);
+}
+
+fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend, route: @import("../backends/metal_runtime.zig").TestF32LinearRoute) !void {
     const a = std.testing.allocator;
     const metal = @import("../ops/metal_compute.zig");
     const runtime = @import("../backends/metal_runtime.zig");
+    const route_env = try route.apply();
+    defer route_env.restore();
     const compute: *metal.MetalCompute = @ptrCast(@alignCast(cb.ptr));
     compute.require_f32_linears = true;
     const raw = compute.provider_impl.raw_decode_runtime;
@@ -11109,7 +11219,10 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
         const reference_next = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, layer, 1, null);
         reference.free(expected);
         expected = reference_next;
-        try std.testing.expect(runtime.runtimeMemorySnapshot(raw).mps_dense_linear_active_frame_calls >= before.mps_dense_linear_active_frame_calls + 7);
+        // A layer's projections are vendor products with cached views, or
+        // encoder tiles (24 rows) with neither.
+        const vendor_calls = runtime.runtimeMemorySnapshot(raw).mps_dense_linear_active_frame_calls - before.mps_dense_linear_active_frame_calls;
+        if (route == .vendor_matrix) try std.testing.expect(vendor_calls >= 7) else try std.testing.expectEqual(@as(u64, 0), vendor_calls);
         try std.testing.expectEqual(@as(u64, 0), runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity));
     }
     // An external frame owns its completion boundary. Its views must remain
@@ -11119,7 +11232,7 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
     const external = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, 0, 1, null);
     defer cb.free(external);
     try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
-    try std.testing.expect(runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
+    try std.testing.expectEqual(route == .vendor_matrix, runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
     try cb.decoderRuntimeSubmitAndWaitFrame();
     try cb.releaseFrameActivationViews();
     const external_reference = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, 0, 1, null);
@@ -11133,7 +11246,8 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
 }
 
 test "embeddinggemma2 Metal video vision layers retire completed MPS views and preserve external frame ownership" {
-    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetime);
+    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeEncoderTile);
+    try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeVendorMatrix);
 }
 
 test "model aware media audio preflight matches independently prepared feature masks" {

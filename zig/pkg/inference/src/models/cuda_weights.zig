@@ -65,6 +65,23 @@ pub fn ensureCudaGlinerModernBertGgufEligible(
     }
 }
 
+/// A dense causal GGUF decoder on CUDA: every quantized tensor has a CUDA
+/// projection, embedding and head kernel (Q4_0, Q4_K, Q6_K, Q8_0). Other
+/// quantizations (Q5_0, Q5_K, ...) have no linear kernel and are refused at
+/// load rather than at the first projection.
+pub fn ensureCudaCausalGgufEligible(report: GgufInspectionReport) !void {
+    for (report.all_tensor_types) |entry| {
+        if (!entry.tensor_type.isQuantized()) continue;
+        switch (entry.tensor_type) {
+            .known => |kind| switch (kind) {
+                .Q4_0, .Q4_K, .Q6_K, .Q8_0 => {},
+                else => return error.UnsupportedCudaArchitecture,
+            },
+            else => return error.UnsupportedCudaArchitecture,
+        }
+    }
+}
+
 pub fn resolveCudaA4bInferenceConfigForModelListing(
     allocator: std.mem.Allocator,
     model_path: []const u8,
@@ -89,17 +106,27 @@ pub fn resolveCudaA4bGptInferenceConfig(
     request: ?backend_contracts.A4bInferenceRequest,
     artifact_qualified: bool,
 ) !?backend_contracts.A4bInferenceConfig {
-    // Apply the CUDA defaults (16 GiB envelope, resident placement) before
+    // Apply the CUDA defaults (the qualified envelope, resident placement) before
     // the geometry pre-pass. Validating the raw request first rejects an
     // explicit `residency_mode: resident` without `memory_budget_mb` against
     // the streamed floor, so the documented default could never apply.
-    const effective = backend_contracts.effectiveCudaA4bRequest(request);
+    const effective = backend_contracts.effectiveResidentExpertRequest(request, backend_contracts.maxQualifiedCudaResidentBudgetMb());
     const detected = (try resolveA4bGptInferenceConfig(
         gpt_config,
         if (request != null) effective else null,
         artifact_qualified,
     )) orelse return null;
-    return try backend_contracts.buildCudaA4bInferenceConfig(request, detected.geometry);
+    // Tests resolve against the qualified envelope; the device sizing has its
+    // own test in backend_contracts.
+    const device_bytes: u64 = if (@import("builtin").is_test) 0 else @import("../backends/backends.zig").cudaDeviceMemoryBytes(.cuda);
+    // `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB=0` keeps the default
+    // reserve, and with it 256-row chunks for prompts past the coalescing limit.
+    const prefill_scratch_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB") orelse backend_contracts.resident_expert_prefill_scratch_mb, 2048));
+    // `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB=0` keeps the qualified
+    // weight share: no packed expert planes and no dense BF16 mirrors.
+    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse backend_contracts.resident_expert_prefill_weights_mb, 64 * 1024));
+    const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb, prefill_weights_mb);
+    return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }
 
 pub fn cudaProfileForArch(
@@ -150,7 +177,7 @@ pub fn cudaProfileForArch(
             .qwen3 => if (task == .generic and model_manifest.isLastTokenDecoderEmbedder())
                 .qwen3_embedding
             else if (task == .generic and model_manifest.model_type == .generator and
-                model_manifest.nativeWeightArtifactKind() == .safetensors and
+                (model_manifest.nativeWeightArtifactKind() == .safetensors or model_manifest.usesGgufWeights()) and
                 denseCausalTransformerGeometrySupported(cfg))
                 .causal_transformer
             else
@@ -727,6 +754,12 @@ pub fn prepareWithOptions(
         defer if (report_opt) |*report| report.deinit();
         if (report_opt) |report| try ensureCudaGlinerModernBertGgufEligible(model_manifest, report);
     }
+    if (model_manifest.usesGgufWeights() and model_manifest.model_type == .generator) {
+        var report_opt = try inspectGgufModelForListing(allocator, model_path, model_manifest);
+        defer if (report_opt) |*report| report.deinit();
+        if (report_opt) |report| if (std.mem.eql(u8, report.architecture, "qwen3"))
+            try ensureCudaCausalGgufEligible(report);
+    }
     const a4b_inference = if (required_profile_override == null)
         try resolveCudaA4bInferenceConfigForModelListing(
             allocator,
@@ -776,6 +809,16 @@ pub fn prepareWithOptions(
 
     const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
     if (debug_cuda_session) std.log.info("cuda-session: prepare host weights start path={s}", .{model_path});
+    // Every load drops the artifact from the file cache when it finishes, so
+    // a start reads the weights from storage. The A4B load reads its sources
+    // through its own staged pipeline.
+    if (a4b_inference == null) {
+        if (model_manifest.gguf_path orelse model_manifest.safetensors_path) |artifact| {
+            const read_ahead_started_ns = platform.time.monotonicNs();
+            const bytes = c_file.readAheadFile(allocator, artifact) catch 0;
+            if (bytes != 0) std.log.info("inference_model_load backend=cuda phase=read_ahead bytes={d} elapsed_ms={d}", .{ bytes, (platform.time.monotonicNs() -| read_ahead_started_ns) / std.time.ns_per_ms });
+        }
+    }
     const host_prepare_started_ns = platform.time.monotonicNs();
     manifest_owned = false; // fromOwnedManifest consumes it even on failure.
     var loaded_model = try model_definition.LoadedModel.fromOwnedManifest(allocator, model_path, model_manifest);
@@ -872,6 +915,7 @@ pub fn prepareWithOptions(
                 {
                     cuda_compute.kernels.gqa_prefill_profile = .mma;
                     cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
+                    cuda_compute.kernels.single_kv_flash_min_keys = @import("../ops/cuda/kernels.zig").singleKvFlashMinKeys();
                 } else if (cuda_compute.kernels.gqa_prefill_profile == .flash_f16_sm89 or cuda_compute.kernels.gqa_prefill_profile == .required_flash_f16_sm89) {
                     cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
                 }
@@ -982,6 +1026,7 @@ pub fn prepareWithOptions(
         return error.A4bCudaKernelUnavailable;
     }
     cuda_compute.gemma4.a4b_inference = a4b_inference;
+    cuda_compute.gemma4.prefill_weight_mirrors = if (a4b_inference) |a4b| backend_contracts.residentExpertPrefillWeightsAdmitted(a4b) else false;
     const dense_q16 = dense_gemma4 and blk: {
         const cfg = host_weights_owner.architecture.gpt;
         break :blk cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 8 and
@@ -1336,8 +1381,8 @@ test "CUDA causal transformer profile distinguishes generation from embedding an
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
     manifest.model_type = .generator;
     manifest.safetensors_path = null;
-    manifest.gguf_path = "unqualified.gguf";
-    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    manifest.gguf_path = "model.gguf";
+    try std.testing.expectEqual(CudaCapabilityProfile.causal_transformer, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
     manifest.safetensors_path = "weights.safetensors";
     manifest.gguf_path = null;
     cfg.num_key_value_heads = 3;

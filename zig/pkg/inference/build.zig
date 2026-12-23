@@ -2053,11 +2053,16 @@ pub fn build(b: *std.Build) void {
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_audio_tests, .{ .dest_sub_path = "media-chunk-audio-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_planning_tests, .{ .dest_sub_path = "media-chunk-planning-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_sampling_tests, .{ .dest_sub_path = "media-chunk-sampling-tests" }).step);
+    const qat_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "QAT ", " integration: loss decreases over training steps" } });
+    const run_qat = b.addRunArtifact(qat_tests);
+    // CUDA availability and ANTFLY_REQUIRE_CUDA_TESTS can change between runs.
+    run_qat.has_side_effects = true;
+    b.step("test-qat", "Check native graph Q8_0 and Q4_K training, resume and projection exports").dependOn(&run_qat.step);
     // Shot-boundary detection and plan execution: geometry, windowing,
     // timeline and plan tests always run; ONNX parity, plan conformance and
     // accelerated-backend checks run when ANTFLY_TRANSNETV2_MODEL (or the
     // default model path) names the weights.
-    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed", "streamed segments", "streamed diarization", "incremental analysis", "ranged resampling", "row argmax", "whisper decode steps through a plan", "parakeet windowed TDT" } });
+    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed", "streamed segments", "streamed diarization", "incremental analysis", "ranged resampling", "row argmax", "whisper decode steps through a plan", "parakeet windowed TDT", "a write op that still answers bool defers like a void write", "hashOperand recurses into a nested plain struct", "elementView" } });
     const run_shot_tests = b.addRunArtifact(shot_tests);
     run_shot_tests.has_side_effects = true;
     b.step("test-shot-boundaries", "Qualify native shot-boundary detection, windowing and shot-cut chunk placement").dependOn(&run_shot_tests.step);
@@ -2332,7 +2337,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = link_libc,
         }),
-        .filters = &.{"Whisper"},
+        .filters = &.{ "Whisper", "tabled forward transform" },
     });
     @import("antfly_media").support.attach(b, frontend_fft_tests.root_module, b.path(b.fmt("{s}/lib/media", .{shared_lib_root})));
     const run_frontend_fft = b.addRunArtifact(frontend_fft_tests);
