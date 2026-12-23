@@ -1841,6 +1841,7 @@ pub fn build(b: *std.Build) void {
     glide_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
     glide_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     glide_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+    glide_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     glide_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
     glide_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
     glide_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
