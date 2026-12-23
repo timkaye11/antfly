@@ -8608,7 +8608,10 @@ fn runGlideReadout(
         glide_mod.trace.mark("backbone forward");
         const values = try allocator.alloc(f32, rows * glide_mod.max_options);
         errdefer allocator.free(values);
-        try head.apply(hidden_rows, rows, values);
+        if (image_count != 0 and glide_decoder.multimodalBf16(cb))
+            try head.applyBf16(hidden_rows, rows, values)
+        else
+            try head.apply(hidden_rows, rows, values);
         break :blk values;
     };
     errdefer allocator.free(logits);

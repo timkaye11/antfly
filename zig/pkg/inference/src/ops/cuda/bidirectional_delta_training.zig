@@ -336,30 +336,33 @@ pub const Frame = struct {
             return f.publish(try f.own(try f.d.cb.linear(x, w, b, m, k, n)));
         }
         if (f.d.bf16_decoder and f.narrow() != 0 and tensor(w).dtype == .bf16) {
-            // The classic BF16-output GEMM can select a different reduction
-            // from the general inference projection. Widen only after it
-            // has published the result. Both temporaries stay on this stream.
-            const weight = tensor(w);
-            if (weight.quant_type != null or weight.buffer.len < try std.math.mul(usize, count(w), 2)) return error.InvalidShape;
-            const c = f.d.compute;
-            const blas = try cuda.trainingBlas(c);
-            const out = try f.alloc(m, n);
-            const packed_out = try f.alloc(m, (n + 1) / 2);
-            defer f.release(packed_out);
-            const input = (try cuda.stageBf16ActivationForCublasLt(c, tensor(x), m, k)) orelse return error.CudaKernelUnavailable;
-            // Workspace capacity affects the reduction chosen for narrow
-            // projections. Bind it only for this GEMM, but keep its backing
-            // alive across frames for reuse on the training stream.
-            const arithmetic = @import("libraries.zig").MatmulArithmetic.bf16_reduced;
-            const major = c.ctx.info.compute_major;
-            const bytes = try arithmetic.workspaceBytes(major);
-            if (f.d.projection_workspace == null)
-                f.d.projection_workspace = f.take(try f.alloc(1, bytes / @sizeOf(f32)));
-            try blas.linearBf16(c.ctx.stream, @ptrFromInt(ptr(packed_out)), @ptrFromInt(input.ptr), @ptrFromInt(weight.buffer.ptr), m, k, n, arithmetic, @ptrFromInt(ptr(f.d.projection_workspace)), bytes, major, .{});
-            try c.scalar_clamp_kernel.widen16Bit(&c.ctx, ptr(packed_out), ptr(out), m * n, true);
-            return out;
+            return f.bf16Projection(x, w, m, k, n, .{});
         }
         return f.publish(try f.own(try f.d.cb.linearNoBias(x, w, m, k, n)));
+    }
+    fn bf16Projection(f: *Frame, x: CT, w: CT, m: usize, k: usize, n: usize, program: @import("libraries.zig").Bf16GemmProgram) !CT {
+        // The classic BF16-output GEMM can select a different reduction
+        // from the general inference projection. Widen only after it
+        // has published the result. Both temporaries stay on this stream.
+        const weight = tensor(w);
+        if (weight.quant_type != null or weight.buffer.len < try std.math.mul(usize, count(w), 2)) return error.InvalidShape;
+        const c = f.d.compute;
+        const blas = try cuda.trainingBlas(c);
+        const out = try f.alloc(m, n);
+        const packed_out = try f.alloc(m, (n + 1) / 2);
+        defer f.release(packed_out);
+        const input = (try cuda.stageBf16ActivationForCublasLt(c, tensor(x), m, k)) orelse return error.CudaKernelUnavailable;
+        // Workspace capacity affects the reduction chosen for narrow
+        // projections. Bind it only for this GEMM, but keep its backing
+        // alive across frames for reuse on the training stream.
+        const arithmetic = @import("libraries.zig").MatmulArithmetic.bf16_reduced;
+        const major = c.ctx.info.compute_major;
+        const bytes = try arithmetic.workspaceBytes(major);
+        if (f.d.projection_workspace == null)
+            f.d.projection_workspace = f.take(try f.alloc(1, bytes / @sizeOf(f32)));
+        try blas.linearBf16(c.ctx.stream, @ptrFromInt(ptr(packed_out)), @ptrFromInt(input.ptr), @ptrFromInt(weight.buffer.ptr), m, k, n, arithmetic, @ptrFromInt(ptr(f.d.projection_workspace)), bytes, major, program);
+        try c.scalar_clamp_kernel.widen16Bit(&c.ctx, ptr(packed_out), ptr(out), m * n, true);
+        return out;
     }
     pub fn inputGrad(f: *Frame, dy: CT, w: CT, m: usize, k: usize, n: usize) !CT {
         const weight = tensor(w);
@@ -371,6 +374,10 @@ pub const Frame = struct {
         }
         try check(dy, m * n);
         if (count(w) != k * n or weight.buffer.len < k * n * 2) return error.InvalidShape;
+        // dX = dY W. Interpret the same physical matrix as the transpose
+        // of the forward weight without allocating a transposed copy.
+        if (f.d.bf16_decoder and f.narrow() != 0 and weight.dtype == .bf16)
+            return f.bf16Projection(dy, w, m, n, k, .{ .weight_layout = .column_major });
         const out = try f.alloc(m, k);
         const c = f.d.compute;
         const lt = if (c.cublaslt) |*blas| blas else return error.CudaKernelUnavailable;

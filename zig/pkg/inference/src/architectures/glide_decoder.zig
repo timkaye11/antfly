@@ -116,7 +116,7 @@ fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: 
 }
 
 /// All questions about the same state share one vision-tower result per image.
-pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool, projections: ?*const projector.ProjectionWeights) ![]f32 {
+pub fn imageFeatureRows(cb: *ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool, projections: ?*const projector.ProjectionWeights) ![]f32 {
     if (cb.kind() != .cuda or !config.hasQwen35VisionArchitectureContract()) return error.UnsupportedGlideImages;
     if (images.len == 0 or images.len > image_names.len or ids.len == 0 or mask.len != ids.len or batch == 0 or ids.len % batch != 0)
         return error.InvalidInputShape;
@@ -134,6 +134,18 @@ pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config:
     const modalities = try a.alloc(u8, plan.tokens);
     defer a.free(modalities);
     for (modalities, plan.ids) |*dest, id| dest.* = if (id == config.image_token_index) image_plan.image_modality else image_plan.text_modality;
+    if (build_options.enable_cuda and multimodalBf16(cb)) {
+        if (last_ffn_input or midloop or projections != null) return error.IncompatibleGlidePrecision;
+        return @import("glide_cuda_graph.zig").featureRows(cb, a, config, .{
+            .ids = plan.ids,
+            .lengths = plan.lengths,
+            .markers = readout_index,
+            .modes = modalities,
+            .grids = grids[0..images.len],
+            .geometry = geometries[0..images.len],
+            .images = images,
+        });
+    }
     const span_starts = try a.alloc(usize, images.len * batch);
     defer a.free(span_starts);
     for (plan.starts, plan.lengths, 0..) |start, len, row| {
@@ -172,6 +184,12 @@ pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config:
     var forward = Forward{ .cb = cb, .allocator = a, .config = config, .plan = &plan, .initial_hidden = hidden, .last_ffn_input = last_ffn_input, .midloop = midloop };
     owns_hidden = false;
     return forward.run();
+}
+
+pub fn multimodalBf16(cb: *const ComputeBackend) bool {
+    if (!build_options.enable_cuda or !cb.isDirect(.cuda)) return false;
+    const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    return compute.glide.multimodal_bf16;
 }
 
 /// Packed-row layout: real tokens of every row concatenated in row order.

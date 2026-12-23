@@ -55,6 +55,8 @@ pub const State = struct {
     gb10_gate_up_workspace: bool = false,
     gb10_long_temp_cache: bool = false,
     gb10_vision_attention: bool = false,
+    // This session preserved the original BF16 projections at upload.
+    multimodal_bf16: bool = false,
     bf16_vision_hd64: bool = false,
     vision_cudnn_default: bool = true,
     vision_byte_welford: bool = false,

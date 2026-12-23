@@ -202,6 +202,7 @@ pub fn exportTeacher(a: A, io: std.Io, model: []const u8, input: []const u8, out
             var plan, const questions, var media = try r.prepare(tmp, a, io, input, session, tok, &head.config);
             defer media.deinit();
             defer plan.deinit();
+            glide.trace.begin();
             const result = try pipeline.run(tmp, a, session, &plan, &head.config, questions, null, .{});
             for (r.questions, result.probabilities) |*q, probs| q.teacher_probs = probs;
             // The teacher split lives in another directory. Preserve the

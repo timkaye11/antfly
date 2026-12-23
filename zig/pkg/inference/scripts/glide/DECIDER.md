@@ -151,6 +151,9 @@ The training split, optimizer and gradient arithmetic stay in FP32.
 The default `"training"` retains the FP32 validation reference. The
 report records the choice in `vision_eval`.
 
+For native BF16 vision LoRA, use `vision_eval=training` and follow
+the [BF16 merge and reload procedure](#shared-bf16-multimodal-forward).
+
 Inference evaluation constructs the effective projections on the GPU,
 rounds them to BF16, and presents them to the vision tower in the
 checkpoint loader's storage type. Only the selected projections need
@@ -706,8 +709,8 @@ This opt-in mode requires a dense BF16 checkpoint and
 `vision_eval=training`. A separate merge and reload check measures
 deployment drift with the serving decoder. Keep the native FP32
 default for existing jobs. **BF16 alone fails the 5% publisher
-gradient limit.** See [encoder precision](#bf16-vision-encoder-precision)
-for the combined encoder and decoder controls. Check the full
+gradient limit.** See [the combined training and serving checks](#shared-bf16-multimodal-forward)
+for the encoder and decoder controls. Check the full
 trajectory before using an adapter trained in this mode.
 
 The [GB10 baseline](cuda-gb10-decider-native-vision-bf16.json) used
@@ -1164,6 +1167,7 @@ the short two-page Flash training job. Three runs per build in ABBAAB
 order took a median 2.655 seconds before and 2.649 seconds after for
 four updates. Each run reproduced the files of its own build.
 
+The replay baseline below predates the [BF16 projection gradient change](#shared-bf16-multimodal-forward).
 The independent trajectory check uses the same **5% per-tensor limit**
 on the dense gradient and both LoRA factors at every step. It includes
 text-only steps, which must have exactly zero vision gradients.
@@ -1211,8 +1215,85 @@ decisions stayed correct, but the native serving path exceeded the
 0.07089 with `ANTFLY_DECIDER_CUDA_VISION_BF16=1`, and 0.15769 with
 `ANTFLY_GLIDE_CUDA_FP32=1`. The publisher reloaded the same checkpoint
 with drift of 0.00508 or less. Training with autograd order also left
-native drift above the limit, even with BF16 vision (0.01047). Treat
-native deployment of both all-layer QKV adapters as unqualified.
+native drift above the limit, even with BF16 vision (0.01047). Both
+all-layer QKV adapters remain unqualified on those serving paths.
+
+#### Shared BF16 multimodal forward
+
+For the tested dense Decider v1.2 checkpoints on GB10, use
+`"target": "vision"`, `"vision_precision": "bf16"`,
+`"vision_eval": "training"` and `"capture_trajectory": true`.
+Leave `ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER` unset. Make cuDNN
+available to both processes. From this directory, with a fresh job
+output and reload directory, run
+
+```sh
+ANTFLY_CUDA_TRAINING_BF16_VISION=1 ANTFLY_CUDA_TRAINING_BF16_DECODER=1 \
+  "$TRAINER" "$JOB"
+python3 check_decider_vision.py "$JOB" --trajectory --precision publisher
+ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16=1 \
+  python3 qualify_decider.py reload "$JOB" --trainer "$TRAINER" --merge "$MERGE"
+```
+
+Set `ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16=1` **before loading the
+merged checkpoint** in the CUDA service. This opt-in setting keeps
+the projections in BF16 during upload. It requires dense BF16 weights
+and excludes NF4 and forced FP32. It also affects the weights available
+to text-only requests, which still use the packed text decoder.
+The older `ANTFLY_DECIDER_CUDA_VISION_BF16` flag alone keeps the
+ordinary serving decoder.
+
+For image requests the shared graph processes each unpadded sequence
+independently. Attention stays local to each image. The merger sees
+all the request's patches together. Every question reads its own
+marker after the full decoder. Serving releases each block's inputs as
+it advances and rounds readout weights and scores to BF16.
+
+The [GB10 measurements](cuda-gb10-decider-multimodal-bf16.json) compare
+vision gradients against publisher autograd at each run's own
+pre-update weights. For the 27B reference we staged transfers through
+pinned memory and recomputed decoder activations to fit one GPU.
+The previous projection backward pass cast the FP32 cuBLASLt output
+to BF16. The current pass uses the forward cuBLAS workspace and BF16
+output directly.
+Every dense gradient and both LoRA factors passed the existing 5%
+limit across all 32 updates in default branch order. The table gives
+the largest relative L2 error across targets and updates. Repeating
+the seven jobs with the final binary reproduced every step loss and
+all 53 saved tensor files byte for byte.
+
+| Vision LoRA job | Updates | Previous | BF16 GEMM output | Peak GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Flash last QKV | 4 | 1.19% | 1.47% | 9.12 |
+| Flash all 24 QKV | 2 | 2.31% | 3.71% | 10.51 |
+| Flash mixed resolutions | 4 | 1.99% | 1.62% | 9.68 |
+| Flash OCR | 12 | 4.53% | 3.41% | 10.98 |
+| Flash split request | 2 | 1.61% | 1.44% | 9.12 |
+| 27B all 27 QKV | 2 | **5.31%** | 3.36% | 51.62 |
+| 27B OCR | 6 | 3.73% | 3.79% | 53.27 |
+
+Reversing the branch order still failed on Flash all-layer QKV
+(7.02% at step two). Accumulating the rounded branch contributions
+in FP32 and rounding once gave 4.13% with the previous GEMM and
+3.11% with the new one. We kept the original BF16 additions. Only
+that schedule was tested across the full matrix above.
+
+**Merged checkpoints.** Seven reload checks passed using the shared
+forward. These covered the two original Flash all-layer adapters,
+the original Flash OCR adapter, and the new all-layer and OCR adapters
+for both models. Each check compared every option on two held-out
+questions. All decisions stayed correct, NLL matched, and the largest
+probability difference was below 1e-16. The checks reuse the same
+two-page and screenshot fixtures. They measure deployment drift and
+do not establish generalization to new documents.
+
+**Serving cost.** On the original Flash all-layer adapter the shared
+path reduced maximum probability drift from 0.11318 to zero. It also
+increased median warm session time from 77.5 to 127.6 ms. We used
+`ANTFLY_GLIDE_TRACE=1` with `--teacher` and measured seven calls after
+one warmup, excluding preprocessing and model load. Each mode repeated
+the same two decisions exactly after an intervening OCR request and a
+text-only request. These timings cover one two-page input on GB10.
 
 #### Publisher BF16 vision training
 

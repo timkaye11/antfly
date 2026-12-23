@@ -1187,8 +1187,12 @@ including partial tiles and both ends of the two-part schedule.
 
 `ANTFLY_CUDA_TRAINING_BF16_DECODER=1` selects the experimental BF16
 decoder schedule, including online attention and its backward replay.
-Bias-free BF16 projections use the existing classic cuBLAS BF16-output
-GEMM and widen the published values on the same stream. The trainer
+Bias-free BF16 projections and the input adjoints of resident BF16
+weights use the existing classic cuBLAS BF16-output GEMM and widen
+the published values on the same stream. The adjoint binds the same
+weight in column-major layout to compute `dY W` without copying it.
+This choice changes the reduction compared with widening the GEMM
+output to FP32 and casting afterward. The trainer
 allocates the workspace on first use, binds it for each GEMM and retains
 it across frame retirement. Its capacity follows the shared cuBLAS
 arithmetic policy (32 MiB on GB10). The grouped
@@ -1196,6 +1200,12 @@ rotary program in `cuda_reduce_rope.zig` shares the serving phase
 calculation, taking the reciprocal after the positive power. The
 independent check exercises both directions at 301 positions, including
 two BF16 rounding boundaries at positions 64 and 299.
+
+For dense joint Decider checkpoints, the separate serving option
+`ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16=1` preserves BF16 projections
+at load time and uses the same forward regions for image requests.
+See the [merge and reload checks](DECIDER.md#shared-bf16-multimodal-forward)
+for the tested scope and the effects on serving.
 
 In the shared `cuda_rms_norm.zig` program each lane accumulates four adjacent
 FP32 columns independently, folds the partial sums left to right, then
