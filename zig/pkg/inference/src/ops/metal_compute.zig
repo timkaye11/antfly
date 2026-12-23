@@ -904,7 +904,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (metal_runtime.hasActiveFrame(runtime)) {
             if (cancel or !metal_runtime.activeFrameHasWork(runtime)) try metal_runtime.cancelFrame(runtime) else try metal_runtime.flushActiveFrame(runtime);
         }
-        if (metal_runtime.hasSubmittedFrame(runtime)) try metal_runtime.waitFrame(runtime);
+        // A frame whose wait was deferred to the next frame has no next
+        // frame once its operation ends: it is awaited here.
+        if (metal_runtime.hasSubmittedFrame(runtime) or metal_runtime.hasDeferredFrameWait(runtime)) try metal_runtime.waitFrame(runtime);
     }
     pub fn drainManagedFrame(cb: *const ops.ComputeBackend, graph: *const ml.graph.Graph, operation: operation_mod.Borrowed) !void {
         if (!operationAccepts(cb.vtable)) return error.BackendOperationChanged;
@@ -924,7 +926,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             // Async frozen profiles remain unregistered until they can transfer
             // actual command-buffer ownership independently of this host ticket.
             const runtime = provider.raw_decode_runtime;
-            if (metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime)) return error.BackendOperationUnfinishedFrame;
+            if (metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime) or metal_runtime.hasDeferredFrameWait(runtime)) return error.BackendOperationUnfinishedFrame;
         }
         // Unknown legacy frames retain their original caller-owned lifecycle;
         // only synchronous SDK mutations were serialized. No region profile or
@@ -1980,6 +1982,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     boundary_linear_slots: std.AutoHashMapUnmanaged(DynamicLinearSlotKey, CachedPreparedSlot) = .empty,
     eager_quant_mirrors_preferred: bool = false,
     dynamic_layer_norm_slots: std.AutoHashMapUnmanaged(DynamicLayerNormSlotKey, CachedPreparedSlot) = .empty,
+    host_visible_layer_norm_slots: bool = false,
     /// The last segment-attention control translated for the device kernels.
     /// Every layer of a training step, forward and backward, shares one
     /// control; matching it by content (never by identity) skips its
@@ -6750,7 +6753,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // releasing request tensors or handing the shared encoder to a peer.
         const runtime = self.provider_impl.raw_decode_runtime;
         if (owns_provider and metal_runtime.hasActiveFrame(runtime)) metal_runtime.cancelFrame(runtime) catch {};
-        if (owns_provider and metal_runtime.hasSubmittedFrame(runtime)) metal_runtime.waitFrame(runtime) catch {};
+        // A deferred wait is still a submitted frame here: the provider's
+        // caches below refuse to be released under one.
+        if (owns_provider and (metal_runtime.hasSubmittedFrame(runtime) or metal_runtime.hasDeferredFrameWait(runtime))) metal_runtime.waitFrame(runtime) catch {};
         while (self.audio_storage_depth != 0) {
             if (!(audioStorageOp(self, false) catch false)) platform.inference_process_supervisor.restartWorker();
         }
@@ -9464,7 +9469,76 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn ensureDynamicLayerNormSlot(self: *MetalCompute, gamma: CT, beta: CT, hidden_size: usize) !?usize {
-        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0, false);
+        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0, self.host_visible_layer_norm_slots);
+    }
+
+    /// Inside the scope a layer norm's request slot copies its scale and
+    /// shift into host-visible storage. A private slot is filled by a blit
+    /// the caller waits for, twice per norm, and that wait also drains
+    /// whatever the open frame has already handed to the device.
+    pub const HostVisibleLayerNormScope = struct {
+        receiver: *MetalCompute,
+        previous: bool,
+
+        pub fn deinit(self: HostVisibleLayerNormScope) void {
+            self.receiver.host_visible_layer_norm_slots = self.previous;
+        }
+    };
+
+    /// Inside the scope the runtime keeps up to `megabytes` of the private
+    /// scratch its frames release and hands it to the next frame, instead
+    /// of returning it to the system. A frame that follows an awaited one
+    /// otherwise waits, with the device idle, while the system zero-fills
+    /// every buffer it allocates. An explicit
+    /// ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB wins. Leaving the scope restores
+    /// the previous bound and releases what exceeds it.
+    pub const FrameScratchScope = struct {
+        receiver: *MetalCompute,
+        previous: usize,
+
+        pub fn deinit(self: FrameScratchScope) void {
+            metal_runtime.antfly_metal_decode_runtime_end_frame_scratch_retention(self.receiver.provider_impl.raw_decode_runtime, self.previous);
+        }
+    };
+
+    pub fn beginFrameScratchScope(cb: *const ops.ComputeBackend, megabytes: usize) ?FrameScratchScope {
+        if (megabytes == 0 or !acceptsEmbeddingStage(cb)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        return .{ .receiver = self, .previous = metal_runtime.antfly_metal_decode_runtime_begin_frame_scratch_retention(runtime, megabytes) };
+    }
+
+    /// Whether a frame begun behind a submitted one may stream: its
+    /// commands then reach the device before the caller has waited for the
+    /// submitted frame, and the queue runs them after it.
+    pub fn setFrameStreamAhead(cb: *const ops.ComputeBackend, enabled: bool) void {
+        if (!acceptsEmbeddingStage(cb)) return;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return;
+        _ = metal_runtime.antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime, @intFromBool(enabled));
+    }
+
+    /// Leave the wait for the frame just submitted to the runtime: the next
+    /// frame is encoded while it runs and waits for it before its own
+    /// submit. Results stay on the device until then; a host read of them
+    /// goes through a later command buffer and so still sees them complete.
+    /// False when nothing was deferred and the caller must wait itself.
+    pub fn deferSubmittedFrameWait(cb: *const ops.ComputeBackend) bool {
+        if (!acceptsEmbeddingStage(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
+        if (metal_runtime.antfly_metal_decode_runtime_defer_submitted_frame_wait(runtime) == 0) return false;
+        // The deferred frame's wait is no longer observed here.
+        self.audio_submitted_trial = null;
+        return true;
+    }
+
+    pub fn beginHostVisibleLayerNormScope(cb: *const ops.ComputeBackend) ?HostVisibleLayerNormScope {
+        if (!acceptsEmbeddingStage(cb)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const previous = self.host_visible_layer_norm_slots;
+        self.host_visible_layer_norm_slots = true;
+        return .{ .receiver = self, .previous = previous };
     }
 
     fn ensureDynamicLayerNormSlotForPreparation(
@@ -60228,6 +60302,51 @@ test "Metal escaped backing survives submitted plus active frame cancellation un
         safety_open = false;
         _ = retirement.pollRawController(&controller);
         try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backendTotalBytes());
+    }
+}
+
+test "Metal frame with a deferred wait is awaited by operation quiesce and by backend teardown" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const values = [_]f32{ 1, 2, 3, 4 };
+    for ([_]bool{ false, true }) |teardown| {
+        var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+        var context_open = true;
+        defer if (context_open) context.deinit(a);
+        var cb = context.computeBackend();
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const rt = compute.provider_impl.raw_decode_runtime orelse return error.ExpectedMetalRuntime;
+        const source = try auditDeviceTensor(compute, &cb, &values, &.{4});
+        var tensors_open = true;
+        defer if (tensors_open) cb.free(source);
+        const destination = try auditDeviceTensor(compute, &cb, &.{ 0, 0, 0, 0 }, &.{4});
+        defer if (tensors_open) cb.free(destination);
+        try metal_runtime_mod.beginPreparedFrame(rt);
+        errdefer if (metal_runtime_mod.hasActiveFrame(rt)) metal_runtime_mod.cancelFrame(rt) catch {};
+        try std.testing.expect(try MetalCompute.copyTensorInto(&cb, source, destination));
+        try metal_runtime_mod.submitFrame(rt);
+        try std.testing.expect(metal_runtime_mod.hasSubmittedFrame(rt));
+        try std.testing.expect(MetalCompute.deferSubmittedFrameWait(&cb));
+        // The owner no longer sees a frame to wait for, but one is there.
+        try std.testing.expect(!metal_runtime_mod.hasSubmittedFrame(rt));
+        try std.testing.expect(metal_runtime_mod.hasDeferredFrameWait(rt));
+        if (teardown) {
+            // Teardown releases provider caches that refuse a submitted
+            // frame; it must wait for the deferred one first.
+            cb.free(source);
+            cb.free(destination);
+            tensors_open = false;
+            context.deinit(a);
+            context_open = false;
+            continue;
+        }
+        try MetalCompute.operationQuiesce(compute.provider_impl, true);
+        try std.testing.expect(!metal_runtime_mod.hasDeferredFrameWait(rt));
+        try std.testing.expect(!metal_runtime_mod.hasSubmittedFrame(rt));
+        const result = try cb.toFloat32(destination, a);
+        defer a.free(result);
+        try std.testing.expectEqualSlices(f32, &values, result);
     }
 }
 

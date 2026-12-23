@@ -135,6 +135,12 @@ fn qwen3VlProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE");
 }
 
+/// Stage wall times for one image without the profile mode's execution
+/// restrictions: `ANTFLY_QWEN3VL_HOST_TIMING=1` prints one line per image.
+fn qwen3VlHostTimingEnabled() bool {
+    return platform.env.getenvBool("ANTFLY_QWEN3VL_HOST_TIMING");
+}
+
 fn monotonicNowNs() u64 {
     if (comptime @import("builtin").os.tag == .freestanding) return 0;
     var ts: std.posix.timespec = undefined;
@@ -1723,6 +1729,8 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     const stream_frames = limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
     var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
     defer frame_group.deinit();
+    const tower_scopes = VisionTowerScopes.begin(cb);
+    defer tower_scopes.end();
     for (0..cfg.block_count) |layer| {
         try cb.checkExecutionControl();
         try frame_group.begin(true);
@@ -2344,7 +2352,8 @@ fn prepareImageCpu(
     try control.check();
     var zig017_return_error: ?anyerror = null;
     const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
+    const timing = profile or qwen3VlHostTimingEnabled();
+    var stage_started_at = if (timing) monotonicNowNs() else 0;
     var failed_stage: []const u8 = "admission";
     const failed_layer: ?usize = null;
     errdefer if (zig017_return_error) |err| if (profile) {
@@ -2367,7 +2376,7 @@ fn prepareImageCpu(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const decode_ns = profileLap(profile, &stage_started_at);
+    const decode_ns = profileLap(timing, &stage_started_at);
     const decoded_pixels = std.math.mul(usize, decoded.width, decoded.height) catch return zig017_failure: {
         zig017_return_error = error.VisionAdmissionExceeded;
         break :zig017_failure error.VisionAdmissionExceeded;
@@ -2389,13 +2398,13 @@ fn prepareImageCpu(
         .geometry = geometry,
         .patch = cfg.patch_size,
         .merge = cfg.spatial_merge,
-        .profile = profile,
+        .profile = timing,
     };
     image.resizePillowRgb8Rows(allocator, decoded, geometry.width, geometry.height, &writer) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     };
-    const preprocess_ns = profileLap(profile, &stage_started_at) -| writer.elapsed_ns;
+    const preprocess_ns = profileLap(timing, &stage_started_at) -| writer.elapsed_ns;
     try control.check();
     return .{
         .allocator = allocator,
@@ -2606,7 +2615,8 @@ fn encodePreparedSingleImage(
     defer phase_timer.finish();
     var zig017_return_error: ?anyerror = null;
     const profile = qwen3VlProfileEnabled();
-    var stage_started_at = if (profile) monotonicNowNs() else 0;
+    const timing = profile or qwen3VlHostTimingEnabled();
+    var stage_started_at = if (timing) monotonicNowNs() else 0;
     var failed_stage: []const u8 = "admission";
     var failed_layer: ?usize = null;
     errdefer if (zig017_return_error) |err| if (profile) {
@@ -2674,7 +2684,7 @@ fn encodePreparedSingleImage(
             hidden = resident;
         }
     }
-    const patch_embed_ns = profileLap(profile, &stage_started_at);
+    const patch_embed_ns = profileLap(timing, &stage_started_at);
 
     failed_stage = "rope_positions";
     const positions = (visionPositions(allocator, geometry, cfg.spatial_merge) catch |zig017_err| {
@@ -2682,7 +2692,7 @@ fn encodePreparedSingleImage(
         return zig017_err;
     });
     defer allocator.free(positions);
-    const positions_ns = profileLap(profile, &stage_started_at);
+    const positions_ns = profileLap(timing, &stage_started_at);
     var deepstack = std.ArrayListUnmanaged(f32).empty;
     errdefer deepstack.deinit(allocator);
     const vision_trace_layer = if (collect_preprocess_evidence)
@@ -2702,6 +2712,8 @@ fn encodePreparedSingleImage(
     const stream_frames = !collect_preprocess_evidence and limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
     var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
     defer frame_group.deinit();
+    const tower_scopes = VisionTowerScopes.begin(cb);
+    defer tower_scopes.end();
     for (0..cfg.block_count) |layer| {
         // GGUF-backed projector weights bypass ComputeBackend.getWeight, so
         // retain explicit bounded checkpoints even when those weights cache.
@@ -2714,7 +2726,7 @@ fn encodePreparedSingleImage(
         // Bound retained blocks by the larger admitted frame envelope.
         try frame_group.begin(cfg.is_qwen35 and cb.kind() == .metal and
             !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_VISION_FRAME"));
-        const block_started_at = if (profile) monotonicNowNs() else 0;
+        const block_started_at = if (timing) monotonicNowNs() else 0;
         const next = (encoderBlock(cb, allocator, weights, cfg, hidden, positions, geometry.patchCount(), layer, 1) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
@@ -2722,7 +2734,7 @@ fn encodePreparedSingleImage(
         const previous = hidden;
         hidden = next;
         try frame_group.finishBlock(previous, layer + 1 == cfg.block_count);
-        if (profile) blocks_ns +|= monotonicNowNs() -| block_started_at;
+        if (timing) blocks_ns +|= monotonicNowNs() -| block_started_at;
         if (vision_trace_layer != null and vision_trace_layer.? == layer) {
             const trace_host = (cb.toFloat32(hidden, allocator) catch |zig017_err| {
                 zig017_return_error = zig017_err;
@@ -2732,7 +2744,7 @@ fn encodePreparedSingleImage(
             vision_trace_digest = sha256F32LeHex(trace_host);
         }
         if (next_tap < cfg.deepstack_len and cfg.deepstack_layers[next_tap] == layer) {
-            const tap_started_at = if (profile) monotonicNowNs() else 0;
+            const tap_started_at = if (timing) monotonicNowNs() else 0;
             const feature = (mergeProjected(cb, allocator, weights, cfg, hidden, geometry, layer) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
@@ -2747,11 +2759,11 @@ fn encodePreparedSingleImage(
                 zig017_return_error = zig017_err;
                 return zig017_err;
             });
-            if (profile) deepstack_ns +|= monotonicNowNs() -| tap_started_at;
+            if (timing) deepstack_ns +|= monotonicNowNs() -| tap_started_at;
             next_tap += 1;
         }
     }
-    stage_started_at = if (profile) monotonicNowNs() else 0;
+    stage_started_at = if (timing) monotonicNowNs() else 0;
     failed_layer = null;
     if (next_tap != cfg.deepstack_len) return zig017_failure: {
         zig017_return_error = error.InvalidGgufProjector;
@@ -2799,7 +2811,7 @@ fn encodePreparedSingleImage(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const final_merge_ns = profileLap(profile, &stage_started_at);
+    const final_merge_ns = profileLap(timing, &stage_started_at);
     errdefer allocator.free(embeddings);
     const owned_deepstack = (deepstack.toOwnedSlice(allocator) catch |zig017_err| {
         zig017_return_error = zig017_err;
@@ -2808,6 +2820,16 @@ fn encodePreparedSingleImage(
     errdefer allocator.free(owned_deepstack);
     if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
         std.debug.print("LIGHTONOCR3 feature_publication={s} batch=1 rows={d}\n", .{ if (device_output != null) "device_admitted" else "host", geometry.tokenCount() });
+    if (timing and !profile) std.debug.print("qwen3vl-host-timing: patches={d} decode_ms={d:.3} preprocess_ms={d:.3} patchify_ms={d:.3} patch_embed_ms={d:.3} positions_ms={d:.3} blocks_ms={d:.3} final_merge_ms={d:.3}\n", .{
+        geometry.patchCount(),
+        @as(f64, @floatFromInt(decode_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(preprocess_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(patchify_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(patch_embed_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(positions_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(blocks_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(final_merge_ns)) / std.time.ns_per_ms,
+    });
     if (profile) {
         std.debug.print(
             "qwen3vl-projector-profile: patches={d} merged_tokens={d} decode_ms={d:.3} preprocess_ms={d:.3} patchify_ms={d:.3} patch_embed_ms={d:.3} positions_ms={d:.3} blocks_ms={d:.3} deepstack_ms={d:.3} final_merge_ms={d:.3} feature_publication={s} grid_t=1 grid_h={d} grid_w={d} patch_size={d} spatial_merge={d} host_patch_rows={d} host_patch_columns={d} host_source_f32_values={d} host_source_f32le_sha256={s} source_temporal_slices=1 resident_model_temporal_patch={d} pixel_source_storage=f32 resize_policy=pillow_bicubic_rgb8 source_rescale_f32_bits={x} source_mean={any} source_std={any} weight_compute_dtype=unavailable\n",
@@ -2958,6 +2980,19 @@ fn tryLightOnBf16VisionBlock(cb: *const ComputeBackend, weights: *WeightCache, c
     return Cuda.lightOnBf16VisionBlock(cb, input, tensors, positions, rows, cfg.vision_hidden, cfg.intermediate, image_batch, cfg.layer_norm_eps, cfg.rope_theta);
 }
 
+/// A block frame committed whole reaches the device only after the host has
+/// encoded all of it and the system has made every buffer it names resident
+/// (the first block of a pass allocates its scratch new: about 8 ms at 8,320
+/// patches). Each part of a block now goes to the device as it is encoded, so
+/// only the first part waits for either. The frame, its storage and its wait
+/// are unchanged. `ANTFLY_QWEN35_VISION_DISABLE_BLOCK_STREAM=1` commits each
+/// block whole again.
+fn visionBlockStreamPoint(cb: *const ComputeBackend, cfg: Config) void {
+    if (!cfg.is_qwen35 or cb.kind() != .metal) return;
+    if (platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_BLOCK_STREAM")) return;
+    cb.decoderRuntimeStreamFrame();
+}
+
 fn encoderBlock(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -3030,6 +3065,7 @@ fn encoderBlock(
     }));
     errdefer cb.free(residual1);
     const attention_residual_ns = profileLap(profile, &stage_started_at);
+    visionBlockStreamPoint(cb, cfg);
 
     const ln2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ln2", .{layer}) catch |zig017_err| {
         zig017_return_error = zig017_err;
@@ -3059,6 +3095,7 @@ fn encoderBlock(
     }));
     defer if (fc1) |source| cb.free(source);
     const fc1_ns = profileLap(profile, &stage_started_at);
+    visionBlockStreamPoint(cb, cfg);
     failed_stage = "gelu";
     const consumed = if (cfg.block_gelu_tanh and cb.kind() == .native) try cb.unaryConsume(.gelu, fc1.?) else null;
     const activated = consumed orelse (visionBlockActivation(cb, cfg, fc1.?) catch |zig017_err| {
@@ -3151,6 +3188,7 @@ fn visionAttention(
     }));
     defer if (projected_qkv == null) cb.free(qkv);
     const qkv_ns = profileLap(profile, &stage_started_at);
+    visionBlockStreamPoint(cb, cfg);
     var split_rope_ns: u64 = 0;
     failed_stage = "attention";
     const fused_weights = if (build_options.enable_cuda and cfg.is_qwen35 and cb.kind() == .cuda) try VisionOutputWeights.load(weights, cfg, layer) else null;
@@ -3302,6 +3340,39 @@ fn mergeProjectedRows(
     defer cb.free(activated);
     return linearNamed(cb, allocator, weights, false, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
 }
+
+/// What every block frame of one tower pass shares on Metal.
+///
+/// A block's two norms each took two blits the host waited for; their scale
+/// and shift now sit in host-visible storage
+/// (`ANTFLY_QWEN35_VISION_DISABLE_HOST_NORM_SLOTS=1` restores the blits).
+///
+/// Each block is one awaited frame, and every buffer a frame allocated was
+/// new memory the system zero-filled before the device could start: about
+/// 12 ms a block at 8,320 patches with the device idle. The pass keeps the
+/// scratch a block releases, up to `ANTFLY_QWEN35_VISION_FRAME_SCRATCH_MB`
+/// (1024, 0 turns it off), for the next block and returns it when the
+/// pass ends.
+const VisionTowerScopes = struct {
+    const MetalCompute = if (build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute else void;
+    norms: if (build_options.enable_metal) ?MetalCompute.HostVisibleLayerNormScope else void,
+    scratch: if (build_options.enable_metal) ?MetalCompute.FrameScratchScope else void,
+
+    fn begin(cb: *const ComputeBackend) VisionTowerScopes {
+        if (comptime !build_options.enable_metal) return .{ .norms = {}, .scratch = {} };
+        if (cb.kind() != .metal) return .{ .norms = null, .scratch = null };
+        return .{
+            .norms = if (platform.env.getenvBool("ANTFLY_QWEN35_VISION_DISABLE_HOST_NORM_SLOTS")) null else MetalCompute.beginHostVisibleLayerNormScope(cb),
+            .scratch = MetalCompute.beginFrameScratchScope(cb, platform.env.getenvUsize("ANTFLY_QWEN35_VISION_FRAME_SCRATCH_MB") orelse 1024),
+        };
+    }
+
+    fn end(self: VisionTowerScopes) void {
+        if (comptime !build_options.enable_metal) return;
+        if (self.scratch) |scope| scope.deinit();
+        if (self.norms) |scope| scope.deinit();
+    }
+};
 
 fn layerNormNamed(
     cb: *const ComputeBackend,
