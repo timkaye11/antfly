@@ -889,11 +889,14 @@
   {
     "family": "bidirectional_delta_training",
     "file": "bidirectional_delta_training.ptx",
-    "entry": "antfly_sdpa_hsd_bf16_d256_m16n128",
+    "entry": "antfly_rotary_grouped_heads_bf16",
     "producer": "bidirectional_delta_training.cu",
     "exports": [
+      "antfly_rotary_grouped_heads_bf16",
       "antfly_sdpa_hsd_bf16_d256_m16n128",
       "antfly_sdpa_hsd_bf16_d256_score_vjp",
+      "antfly_rms_bf16_vec4_warp_vjp",
+      "antfly_causal_depthwise4_l2_d128_bf16_vec4_warp_vjp",
       "row_norm_f32_vjp",
       "activation_product_f32_vjp",
       "add_low_rank_bf16",
@@ -905,7 +908,12 @@
       "delta128_innovation_f32",
       "delta128_value_adjoint_f32",
       "delta128_key_adjoint_f32",
-      "delta128_gate_adjoint_f32"
+      "delta128_gate_adjoint_f32",
+      "antfly_delta_f32_d128_t64_prefix",
+      "antfly_delta_f32_d128_t64_pack",
+      "antfly_delta_f32_d128_t64_decay",
+      "antfly_delta_f32_d128_t64_innovation",
+      "antfly_delta_f32_d128_t64_update"
     ],
     "nvcc_flags": [
       "--fmad=false",

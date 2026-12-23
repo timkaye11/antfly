@@ -216,6 +216,239 @@ def compare(name, actual, expected):
     print(name, (actual - expected).abs().max().item())
 
 
+def qualify_chunk_scan(launch):
+    # Compare every output with a tokenwise recurrence. Use slow decay to
+    # carry state across both boundaries and include beta=0 at a boundary.
+    n, kh, vh, dim = 131, 2, 6, 128
+    tile = 64
+    chunks = (n + tile - 1) // tile
+    qkv = torch.randn(n, 2 * kh + vh, dim, device="cuda")
+    q, k, v = qkv.split((kh, kh, vh), 1)
+    q.copy_(F.normalize(q, dim=-1) / dim**0.5)
+    k.copy_(F.normalize(k, dim=-1))
+    a, b = torch.randn(2, n, vh, device="cuda").bfloat16()
+    b[64] = -100
+    log_a = torch.full((vh,), -4.0, device="cuda")
+    bias = torch.zeros_like(log_a)
+    decay = (-log_a.exp() * F.softplus(a.float() + bias)).exp()
+    beta = b.sigmoid().float()
+    state = torch.zeros(vh, dim, dim, device="cuda")
+    expected = []
+    for t in range(n):
+        qt, kt = (x[t].repeat_interleave(vh // kh, 0) for x in (q, k))
+        state *= decay[t, :, None, None]
+        update = (v[t] - (state * kt[:, :, None]).sum(1)) * beta[t, :, None]
+        state += kt[:, :, None] * update[:, None, :]
+        expected.append((state * qt[:, :, None]).sum(1))
+
+    def empty(*shape):
+        return torch.empty(*shape, device="cuda")
+
+    gates, prefix = empty(n, vh, 2), empty(chunks, vh, tile)
+    launch(
+        "antfly_delta_f32_d128_t64_prefix",
+        vh * chunks,
+        32,
+        a.float(),
+        b.float(),
+        log_a,
+        bias,
+        gates,
+        prefix,
+        n,
+        vh,
+    )
+    out = torch.full((chunks * tile, vh, dim), -1.0, device="cuda")
+    state.fill_(float("nan"))
+    tables = torch.empty(3, vh, device="cuda", dtype=torch.int64)
+    query, key, kb, vb = empty(4, vh, tile, dim)
+    system = empty(vh, tile, tile)
+    for j in range(chunks):
+        start = j * tile
+        launch(
+            "antfly_delta_f32_d128_t64_pack",
+            vh * tile,
+            dim,
+            qkv,
+            gates,
+            query,
+            key,
+            kb,
+            vb,
+            state,
+            system,
+            tables,
+            start,
+            n,
+            kh,
+            vh,
+        )
+        assert tables.tolist() == [
+            [mat.data_ptr() for mat in batch] for batch in (system, kb, vb)
+        ]
+        torch.bmm(kb, key.mT, out=system)
+        att = query @ key.mT
+        launch(
+            "antfly_delta_f32_d128_t64_decay",
+            vh * tile,
+            dim,
+            prefix[j],
+            query,
+            key,
+            kb,
+            system,
+            att,
+        )
+        for rhs in (kb, vb):
+            rhs.copy_(
+                torch.linalg.solve_triangular(
+                    system, rhs, upper=False, unitriangular=True
+                )
+            )
+        launch("antfly_delta_f32_d128_t64_innovation", vh * tile, dim, vb, kb @ state)
+        launch(
+            "antfly_delta_f32_d128_t64_update",
+            vh * tile,
+            dim,
+            query @ state,
+            att @ vb,
+            prefix[j],
+            key.mT @ vb,
+            state,
+            out,
+            start,
+            n,
+            vh,
+        )
+    assert (out[n:] == -1).all()
+    compare("chunk scan", out[:n], torch.stack(expected))
+
+
+def qualify_chunk_prefix(launch):
+    # Exercise both scan orders, a full chunk, and a one-token tail. Keep
+    # padding in the log prefix but guard the unpadded gate array.
+    heads = 16
+    for n in (64, 65, 129):
+        chunks = (n + 63) // 64
+        x = torch.arange(n * heads, device="cuda").view(n, heads)
+        a = ((x % 179 - 89) / 8).bfloat16().float()
+        b = ((x % 59 - 29) / 4).bfloat16()
+        log_a = torch.arange(heads, device="cuda").float() / 8 - 2
+        bias = log_a + 0.5
+        g = -log_a.exp() * F.softplus(a + bias)
+        expected = (
+            F.pad(g, (0, 0, 0, chunks * 64 - n))
+            .T.contiguous()
+            .view(heads, chunks, 64)
+            .cumsum(-1)
+            .transpose(0, 1)
+        )
+        prefix = torch.empty_like(expected, memory_format=torch.contiguous_format)
+        gates = torch.full((chunks * 64 + 1, heads, 2), -1.0, device="cuda")
+        launch(
+            "antfly_delta_f32_d128_t64_prefix",
+            heads * chunks,
+            32,
+            a,
+            b.float(),
+            log_a,
+            bias,
+            gates,
+            prefix,
+            n,
+            heads,
+        )
+        torch.testing.assert_close(prefix, expected, atol=0, rtol=0)
+        torch.testing.assert_close(gates[:n, :, 0], g.exp(), atol=0, rtol=0)
+        torch.testing.assert_close(gates[:n, :, 1], b.sigmoid().float(), atol=0, rtol=0)
+        assert (gates[n:] == -1).all()
+        print("chunk prefix", n, heads)
+
+
+def qualify_vector_norm(launch):
+    # Use BF16 inputs with sparse outliers to expose reduction order. Reuse
+    # one FP32 cast so autograd combines both RMS paths before publication.
+    for width, gated in ((128, True), (256, False), (2560, False), (5120, False)):
+        rows = 192
+        idx = torch.arange(width * rows, device="cuda").view(rows, width)
+        x = ((idx * 17 % 251 - 125) / 64).bfloat16()
+        x[:, ::97] *= 512
+        x.requires_grad_()
+        w = ((idx[0] * 3 % 43 + 8) / 32).bfloat16()
+        dy = ((idx * 11 % 379 - 189) / 64).bfloat16()
+        xf = x.float()
+        normalized = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6)
+        z = torch.randn_like(x, requires_grad=True) if gated else None
+        if gated:
+            out = (normalized.bfloat16() * w * F.silu(z.float())).bfloat16()
+            dx, dz = torch.autograd.grad(out, (x, z), dy)
+        else:
+            out = (normalized * (1 + w.float())).bfloat16()
+            (dx,) = torch.autograd.grad(out, (x,), dy)
+        for backward in (False, True):
+            dst = torch.empty_like(xf)
+            gate_grad = torch.empty_like(dst) if gated and backward else None
+            launch(
+                "antfly_rms_bf16_vec4_warp_vjp",
+                rows,
+                32,
+                xf,
+                w.float(),
+                dy.float() if backward else None,
+                dst,
+                width,
+                1e-6,
+                float(not gated),
+                z.float() if gated else None,
+                gate_grad,
+            )
+            torch.testing.assert_close(
+                dst, (dx if backward else out).float(), rtol=0, atol=0
+            )
+            if gate_grad is not None:
+                torch.testing.assert_close(gate_grad, dz.float(), rtol=0, atol=0)
+        print("BF16 vector RMS", width, "gated", gated, "exact")
+
+    # Exercise shared forward keys and both grouped backward layouts.
+    for n, kh, vh, copies in (
+        (1, 1, 1, 1),
+        (131, 2, 6, 1),
+        (65, 2, 4, 2),
+        (131, 2, 6, 3),
+    ):
+        width = (2 * kh + vh) * 128
+        x = torch.randn(n, width, device="cuda", dtype=torch.bfloat16)
+        taps = torch.randn(width, 4, device="cuda", dtype=torch.bfloat16)
+        conv = F.conv1d(x.T[None], taps[:, None], padding=3, groups=width)
+        conv = conv[0, :, :n].T.contiguous().requires_grad_()
+        act = F.silu(conv).view(n, -1, 128)
+        q, k, v = act.split((kh, kh, vh), dim=1)
+        q, k = [h.repeat_interleave(copies, 1).float() for h in (q, k)]
+        q, k = [
+            h * torch.rsqrt(h.square().sum(-1, keepdim=True) + 1e-6) for h in (q, k)
+        ]
+        expected = torch.cat((q * 128**-0.5, k, v.float()), dim=1)
+        seed = torch.randn_like(expected)
+        (ref,) = torch.autograd.grad(expected, (conv,), seed)
+        actual, grad = torch.empty_like(expected), torch.empty_like(ref.float())
+        for dst, g in ((actual, None), (grad, seed)):
+            launch(
+                "antfly_causal_depthwise4_l2_d128_bf16_vec4_warp_vjp",
+                n * (2 * kh + vh),
+                32,
+                x.float(),
+                taps.float(),
+                dst,
+                g,
+                kh,
+                vh,
+                copies,
+            )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(grad, ref.float(), atol=0, rtol=0)
+        print("BF16 vector depthwise L2", n, kh, vh, copies, "exact")
+
+
 def online_vjp(launch, q, k, v, output, lse, seed):
     """Replay the graph contractions around the generated score VJP."""
     _, heads, n, dim = q.shape
@@ -321,6 +554,50 @@ def qualify_mixer_order():
                 "Fixture failed to distinguish BF16 accumulation orders"
             )
         print("BF16 mixer branches", len(parts), "reverse order matches autograd")
+
+
+def qualify_bf16_rotary(launch):
+    # A negative power instead of the reciprocal changes the published
+    # cosine at position 64 and sine at 299 for this frequency grid.
+    n, heads, group, dim, rotary = 301, 2, 4, 256, 64
+    theta = 10_000_000.0
+    f = torch.arange(rotary // 2, dtype=torch.float32)
+    inv = (theta ** (2 * f / rotary)).reciprocal().cuda()
+    pos = torch.arange(n, device="cuda", dtype=torch.int32)
+    positions = torch.stack((pos, pos % 17, pos % 23))
+    axes = (f.long() % 3).cuda()
+    angle = positions[axes].T.float() * inv
+    cos, sin = [fn(angle).bfloat16()[:, None] for fn in (torch.cos, torch.sin)]
+    x = torch.randn(n, heads, dim, device="cuda", dtype=torch.bfloat16)
+    x[:, 0, : rotary // 2] = 1
+    x[:, 0, rotary // 2 : rotary] = 0
+    x.requires_grad_()
+    a, b = x[..., :rotary].chunk(2, -1)
+    rotated = torch.cat((a * cos - b * sin, b * cos + a * sin, x[..., rotary:]), -1)
+    expected = rotated.transpose(0, 1).repeat_interleave(group, 0)
+    seed = torch.randn_like(expected).contiguous()
+    (ref,) = torch.autograd.grad(expected, x, seed)
+    for inverse, src, want in ((0, x, expected), (1, seed, ref)):
+        actual = torch.empty(want.shape, device="cuda")
+        launch(
+            "antfly_rotary_grouped_heads_bf16",
+            x.numel() // 256,
+            256,
+            src.float(),
+            actual,
+            positions,
+            n,
+            heads,
+            group,
+            dim,
+            rotary,
+            theta,
+            11,
+            10,
+            inverse,
+        )
+        torch.testing.assert_close(actual, want.float(), atol=0, rtol=0)
+    print("BF16 grouped rotary and adjoint exact")
 
 
 def qualify_rotary(launch, vision, dim, group):
@@ -471,6 +748,10 @@ def main():
         qualify_pointwise(launch)
         qualify_mixer_order()
         qualify_online_attention(launch)
+        qualify_vector_norm(launch)
+        qualify_chunk_prefix(launch)
+        qualify_chunk_scan(launch)
+        qualify_bf16_rotary(launch)
     finally:
         check(driver.cuModuleUnload(module))
 

@@ -1141,6 +1141,55 @@ requiring an L2 error no greater than 0.0005 times the larger of the
 reference norm and one. Omitting the mask can select a different
 attention schedule.
 
+`ANTFLY_CUDA_TRAINING_BF16_DECODER=1` selects the experimental BF16
+decoder schedule, including online attention and its backward replay.
+Bias-free BF16 projections use the existing classic cuBLAS BF16-output
+GEMM and widen the published values on the same stream. The trainer
+allocates the workspace on first use, binds it for each GEMM and retains
+it across frame retirement. Its capacity follows the shared cuBLAS
+arithmetic policy (32 MiB on GB10). The grouped
+rotary program in `cuda_reduce_rope.zig` shares the serving phase
+calculation, taking the reciprocal after the positive power. The
+independent check exercises both directions at 301 positions, including
+two BF16 rounding boundaries at positions 64 and 299.
+
+In the shared `cuda_rms_norm.zig` program each lane accumulates four adjacent
+FP32 columns independently, folds the partial sums left to right, then
+reduces across the warp. RMS rows use this path when their width is a
+multiple of 128. The gated variant rounds the normalized value and the
+weighted product separately, then applies the FP32 SiLU gate. The
+four-tap depthwise program uses the same reduction for Q and K and
+applies the query scale after normalization. Both programs also compute
+input gradients. Forward shares Q/K across their value heads. During
+backward each copy gets its own normalization gradient. The depthwise
+program rounds those gradients to BF16 before summing across copies
+and writes the folded gradient into the consumed QKV buffer. This
+increases the QKV and gradient widths from `2 * kh + vh` to `3 * vh`
+heads during replay. The state-adjoint stripe budget is unchanged.
+Affine LayerNorm keeps its existing schedule.
+
+The standalone Tile catalog supplies the D128 layout and 64-token chunk
+size to the host and `cuda_gated_delta_step.zig`. A prefix scan computes
+log decay per chunk and value head. The pack stage expands grouped keys
+and zeros the tail. Each chunk uses six strided FP32 batched products
+and two unit lower triangular solves with the same coefficient matrix.
+The solves require `cublasStrsmBatched`. State and scratch matrices are
+reused on the training stream. Only the prefix array spans all chunks
+in addition to the existing token tensors.
+
+Backward recomputes the chunk output for gated RMS. The existing striped
+tokenwise adjoint still reconstructs the unscaled prediction error,
+including when beta is zero. Its floating-point order differs from
+autograd through the triangular solves. The
+[Decider checks](DECIDER.md) measure the remaining gradient error.
+
+The independent check also tests both prefix scan orders and compares
+the grouped scan with a tokenwise recurrence over 131 tokens. It checks
+device pointer tables, a zero update gate at row 64 and untouched padding.
+The native CUDA test samples all four value heads on both sides of the
+chunk boundaries and at the last valid row. It compares the four input
+gradient norms and selected Q/K channels with PyTorch autograd.
+
 The gated delta checks compare the shipped PTX to FP32 autograd. On GB10 the
 maximum absolute difference across the gated delta output and gradients for
 the mixed projection, gate and two scalar projections was 3.58e-7 at 131

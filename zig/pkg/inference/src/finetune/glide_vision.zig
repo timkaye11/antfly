@@ -887,7 +887,8 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     defer d.deinit();
     if (head.config.joint) d.projection_math = if (bf16) .bf16 else .f32;
     d.decoder_autograd_order = bf16 and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER");
-    const online_backward = platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_BACKWARD");
+    d.bf16_decoder = bf16 and platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_DECODER");
+    const online_backward = d.bf16_decoder or platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_BACKWARD");
     if (online_backward or platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_ATTENTION"))
         d.enableOnlineAttention(c.headDim(), online_backward);
     d.vision_sdpa = bf16 and d.compute.glide.gb10_vision_attention and d.compute.glide.bf16_vision_hd64 and
@@ -997,6 +998,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .decoder_autograd_order = d.decoder_autograd_order,
         .online_bf16_attention = d.online_bf16_attention,
         .online_bf16_backward = d.online_bf16_backward,
+        .bf16_decoder = d.bf16_decoder,
         .vision_cache_mib = cfg.vision_cache_mib,
         .vision_cache_peak_bytes = cache.peak_bytes,
         .vision_prefix_hits = cache.prefix_hits,
@@ -1338,6 +1340,110 @@ test "GLiDE CUDA retained FP32 block survives forward cleanup and matches the re
     try std.testing.expectEqualSlices(f32, expected, actual);
 }
 
+test "GLiDE CUDA BF16 decoder reuses projection workspace across frame retirement" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .bf16;
+    d.bf16_decoder = true;
+    const k = 2560;
+    const n = 32;
+    const weights = try a.alloc(u16, n * k);
+    defer a.free(weights);
+    @memset(weights, 0);
+    for (0..n) |i| weights[i * k + i] = 0x3f80;
+    const w = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weights), .bf16, &.{ n, k })).?;
+    defer cb.free(w);
+    var workspace: ?CT = null;
+    for ([_]usize{ 217, 287 }) |rows| {
+        var f = Frame{ .d = &d };
+        defer f.deinit();
+        const x = try a.alloc(f32, rows * k);
+        defer a.free(x);
+        for (x, 0..) |*v, i| v.* = 1 + @as(f32, @floatFromInt(i % 251)) / 256;
+        const output = try f.project(try upload(&f, x, rows, k), w, null, rows, k, n);
+        const y = try cb.toFloat32(output, a);
+        defer a.free(y);
+        for (y, 0..) |v, i| try std.testing.expectEqual(roundBf16(x[i / n * k + i % n]), v);
+        try std.testing.expect(d.projection_workspace != null);
+        if (workspace) |previous| try std.testing.expect(previous == d.projection_workspace.?);
+        workspace = d.projection_workspace;
+    }
+}
+
+test "GLiDE CUDA BF16 grouped delta retains state through two full chunks and a short tail" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .bf16;
+    d.bf16_decoder = true;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    const fixture = struct {
+        fn values(frame: *Frame, len: usize, stride: usize) !CT {
+            const xs = try std.testing.allocator.alloc(f32, len);
+            defer std.testing.allocator.free(xs);
+            for (xs, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * stride) % 251)) - 125) / 64;
+            return upload(frame, xs, 1, len);
+        }
+    };
+    const n = 131;
+    const h = 4;
+    const width = (2 * 2 + h) * 128;
+    const p = Frame.Delta{
+        .n = n,
+        .kh = 2,
+        .vh = h,
+        .mixed = try fixture.values(&f, n * width, 17),
+        .z = try fixture.values(&f, n * h * 128, 3),
+        .a = try fixture.values(&f, n * h, 7),
+        .b = try fixture.values(&f, n * h, 11),
+        .conv = try fixture.values(&f, width * 4, 9),
+        .log_a = try fixture.values(&f, h, 13),
+        .bias = try fixture.values(&f, h, 23),
+        .w = try fixture.values(&f, 128, 19),
+        .eps = 1e-6,
+    };
+    const out = try cb.toFloat32((try f.delta(p, null)).output, a);
+    defer a.free(out);
+    // PyTorch chunk_gated_delta_rule with BF16 convolution and gated RMS.
+    const expected = [_][h]f32{
+        .{ 0.064453125, -0.02685546875, 0.2138671875, -0.08935546875 },
+        .{ 0.478515625, -0.06640625, 0.2890625, -0.01904296875 },
+        .{ 1.0, -0.119140625, 0.54296875, -0.115234375 },
+        .{ -0.375, -0.208984375, -0.15234375, 3.140625 },
+        .{ -0.359375, -0.298828125, 0.00051116943359375, -0.54296875 },
+        .{ 0.431640625, -0.036865234375, 0.287109375, -0.404296875 },
+    };
+    for ([_]usize{ 0, 63, 64, 127, 128, 130 }, expected) |row, sample| {
+        for (sample, 0..) |value, head| try std.testing.expectEqual(value, out[(row * h + head) * 128 + 11]);
+    }
+
+    // The reverse scan is tokenwise. Check the four autograd norms and
+    // individual Q/K channels after folding the two copies of each head.
+    const dy = try fixture.values(&f, n * h * 128, 29);
+    const grads = (try f.delta(p, dy)).grad;
+    for (grads, [_]f64{ 281.0368, 212.5807, 39.3777, 10.1641 }, 0..) |g, reference, i| {
+        const values = try cb.toFloat32(g, a);
+        defer a.free(values);
+        var squared: f64 = 0;
+        for (values) |v| squared += @as(f64, v) * v;
+        try std.testing.expectApproxEqRel(reference, @sqrt(squared), 0.001);
+        if (i == 0) {
+            const boundary = [_]f32{ -0.0257568359375, 0.08837890625, 0.0033111572265625, 0.396484375 };
+            // The third channel nearly cancels. Use absolute error for
+            // this slice, bounded by half a BF16 step at its largest value.
+            for (boundary, 0..) |value, head| try std.testing.expectApproxEqAbs(value, values[64 * width + head * 128 + 11], 1.0 / 1024.0);
+        }
+    }
+}
+
 test "GLiDE CUDA hybrid adjoints match directional differences for repeated heads and four causal taps" {
     var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(std.testing.allocator);
     defer device.deinit();
@@ -1479,6 +1585,43 @@ test "GLiDE CUDA vision BF16 affine LayerNorm matches publisher rounding in both
         const values = try cb.toFloat32(result, a);
         defer a.free(values);
         try std.testing.expectEqual(case.expected, values[case.col]);
+    }
+}
+
+test "GLiDE CUDA BF16 vector RMS preserves separate column sums before warp reduction" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .bf16;
+    d.bf16_decoder = true;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    // PyTorch BF16 fixtures with a large feature every 97 columns.
+    // Both the forward and the adjoint straddle a rounding midpoint.
+    const width = 2560;
+    var x: [width]f32 = undefined;
+    var w: [width]f32 = undefined;
+    var dy: [width]f32 = undefined;
+    for ([_]usize{ 73, 55 }) |row| {
+        for (0..width) |i| {
+            const index = row * width + i;
+            x[i] = (@as(f32, @floatFromInt((index * 17) % 251)) - 125) / 64;
+            if (i % 97 == 0) x[i] *= 512;
+            w[i] = @as(f32, @floatFromInt((i * 3) % 43 + 8)) / 32;
+            dy[i] = (@as(f32, @floatFromInt((index * 11) % 379)) - 189) / 64;
+        }
+        const backward = row == 55;
+        const result = try f.norm(try upload(&f, &x, 1, width), try upload(&f, &w, 1, width), null, if (backward) try upload(&f, &dy, 1, width) else null, width, 1e-6, 1);
+        const values = try cb.toFloat32(result, a);
+        defer a.free(values);
+        if (backward) {
+            try std.testing.expectEqual(@as(f32, -0.01519775390625), values[650]);
+        } else {
+            try std.testing.expectEqual(@as(f32, -0.047119140625), values[1949]);
+        }
     }
 }
 

@@ -95,3 +95,132 @@ pub const source_1 =
     \\#endif
     \\
 ;
+
+/// Contiguous row reductions for BF16 training. Each lane accumulates four
+/// adjacent columns independently across the row, folds them left to right,
+/// then exchanges partials in descending warp order. Preserve separate FP32
+/// multiplies and adds in the standalone training image.
+pub const training = struct {
+    const plan = @import("../../cuda_standalone.zig").VectorRowNorm;
+    const fmt = @import("std").fmt.comptimePrint;
+    const f = @import("antfly_tile").fexpr;
+    const dx = f.operand("dy").times(f.operand("inv")).plus(f.operand("twice").times(f.operand("dsq")));
+    pub const source_0 = program.render(
+        \\struct AntflyRowMoments {
+        \\    float square[{{vec}}] = {}, dot[{{vec}}] = {};
+        \\    __device__ void add(unsigned j, float x, float dy) {
+        \\        square[j] += x * x;
+        \\        dot[j] += dy * x;
+        \\    }
+        \\    __device__ static float sum(const float* partial) {
+        \\        float value = partial[0];
+        \\        #pragma unroll
+        \\        for (unsigned j = 1; j < {{vec}}; ++j) value += partial[j];
+        \\        return warp_sum(value);
+        \\    }
+        \\    __device__ float inverse(float factor, float eps) const {
+        \\        return rsqrtf(sum(square) * factor + eps);
+        \\    }
+        \\    __device__ float square_grad(float inv, unsigned divisor) const {
+        \\        return (-0.5f * sum(dot)) * (inv * inv * inv) / divisor;
+        \\    }
+        \\    __device__ static float grad(float x, float dy, float inv, float dsq) {
+        \\        return {{gradient}};
+        \\    }
+        \\};
+        \\
+        \\// The SiLU quotient is evaluated in F32 even when the normalized
+        \\// activation and weighted product are published separately in BF16.
+        \\__device__ static float antfly_vec4_silu(float v) { return {{silu}}; }
+        \\__device__ static float antfly_vec4_rms_dy(
+        \\    const float* gate, unsigned i, float seed, float w) {
+        \\    return gate ? bf16(bf16(seed * antfly_vec4_silu(gate[i])) * w) : seed * w;
+        \\}
+        \\
+        \\extern "C" __global__ void {{rms}}(
+        \\    const float* input, const float* weight, const float* dy, float* out,
+        \\    unsigned width, float eps, float offset, const float* gate, float* dgate) {
+        \\    const unsigned row = blockIdx.x * width;
+        \\    const unsigned first = threadIdx.x * {{vec}};
+        \\    AntflyRowMoments moments;
+        \\    for (unsigned base = first; base < width; base += {{dim}}) {
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j) {
+        \\            const unsigned i = base + j;
+        \\            const float d = dy ? antfly_vec4_rms_dy(gate, row+i, dy[row+i], weight[i] + offset) : 0.0f;
+        \\            moments.add(j, input[row+i], d);
+        \\        }
+        \\    }
+        \\    const float inv = moments.inverse(1.0f / width, eps);
+        \\    const float dsq = dy ? moments.square_grad(inv, width) : 0.0f;
+        \\    for (unsigned i = threadIdx.x; i < width; i += {{threads}}) {
+        \\        const float x = input[row+i], w = weight[i] + offset;
+        \\        const float weighted = gate ? bf16(bf16(x * inv) * w) : (x * inv) * w;
+        \\        if (dy) {
+        \\            const float d = antfly_vec4_rms_dy(gate, row+i, dy[row+i], w);
+        \\            out[row+i] = bf16(moments.grad(x, d, inv, dsq));
+        \\            if (gate) dgate[row+i] = bf16((dy[row+i] * weighted) * silu_grad(gate[row+i]));
+        \\        } else out[row+i] = bf16(gate ? weighted * antfly_vec4_silu(gate[row+i]) : weighted);
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ void {{depthwise}}(
+        \\    const float* x, const float* taps, float* out, const float* grad,
+        \\    unsigned kh, unsigned vh, unsigned copies) {
+        \\    const unsigned heads = 2 * kh + vh, width = heads * {{dim}};
+        \\    const unsigned head = blockIdx.x % heads, t = blockIdx.x / heads;
+        \\    const unsigned channel = head * {{dim}} + threadIdx.x * {{vec}};
+        \\    const unsigned start = t * width + channel;
+        \\    const unsigned repeats = head < 2 * kh ? copies : 1;
+        \\    const unsigned expanded = 2 * kh * copies + vh;
+        \\    const unsigned first = head < 2 * kh ? head * copies : head + expanded - heads;
+        \\    const unsigned base = (t * expanded + first) * {{dim}} + threadIdx.x * {{vec}};
+        \\    const float scale = head < kh ? {{scale}} : 1.0f;
+        \\    float conv[{{vec}}], z[{{vec}}], sum[{{vec}}] = {};
+        \\    AntflyRowMoments moments;
+        \\    #pragma unroll
+        \\    for (unsigned j = 0; j < {{vec}}; ++j) {
+        \\        conv[j] = bf16(antfly_causal_depthwise<true,false,false,false,4>(
+        \\            x, taps, nullptr, t, channel+j, width, 4u, 0u));
+        \\        z[j] = bf16(antfly_vec4_silu(conv[j]));
+        \\        moments.add(j, z[j], 0.0f);
+        \\    }
+        \\    const float inv = head < 2 * kh ? moments.inverse(1.0f, 1e-6f) : 1.0f;
+        \\    // Each repeated head has an independent normalization adjoint.
+        \\    // Round each contribution before summing across the repeated axis.
+        \\    for (unsigned r = 0; r < repeats; ++r) {
+        \\        const unsigned row = base + r * {{dim}};
+        \\        if (!grad) {
+        \\            #pragma unroll
+        \\            for (unsigned j = 0; j < {{vec}}; ++j) out[row+j] = (z[j] * inv) * scale;
+        \\            continue;
+        \\        }
+        \\        float dz[{{vec}}];
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j) {
+        \\            dz[j] = grad[row+j] * scale;
+        \\            moments.dot[j] = dz[j] * z[j];
+        \\        }
+        \\        const float dsq = head < 2 * kh ? moments.square_grad(inv, 1) : 0.0f;
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j)
+        \\            sum[j] += bf16(moments.grad(z[j], dz[j], inv, dsq));
+        \\    }
+        \\    if (grad) {
+        \\        #pragma unroll
+        \\        for (unsigned j = 0; j < {{vec}}; ++j)
+        \\            out[start+j] = bf16(bf16(sum[j]) * silu_grad(conv[j]));
+        \\    }
+        \\}
+        \\
+    , .{
+        .rms = plan.rms,
+        .depthwise = plan.depthwise,
+        .threads = fmt("{d}", .{plan.threads}),
+        .vec = fmt("{d}", .{plan.elements}),
+        .dim = fmt("{d}", .{plan.head_dim}),
+        .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.head_dim))}),
+        .gradient = dx.renderNative(.{}, .{ .dy = "dy", .inv = "inv", .twice = "(2.0f * x)", .dsq = "dsq" }, null),
+        .silu = f.operand("x").siluOf().renderNative(.{ .exp = "expf" }, .{ .x = "v" }, null),
+    });
+};

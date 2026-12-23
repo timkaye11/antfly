@@ -416,9 +416,38 @@ pub const Bf16HeadMajorAttention = struct {
     pub const threads = 128;
 };
 
+/// Four independent accumulators per lane, one warp per contiguous row.
+pub const VectorRowNorm = struct {
+    pub const rms = "antfly_rms_bf16_vec4_warp_vjp";
+    pub const depthwise = "antfly_causal_depthwise4_l2_d128_bf16_vec4_warp_vjp";
+    pub const threads = 32;
+    pub const elements = 4;
+    pub const head_dim = threads * elements;
+};
+
+/// A bounded FP32 triangular solve per head and chunk. The state is D x D
+/// and each packed input is T x D. All chunks share the same workspace.
+pub const DeltaChunk = struct {
+    pub const rows = 64;
+    pub const dim = 128;
+    pub const prefix = "antfly_delta_f32_d128_t64_prefix";
+    pub const pack = "antfly_delta_f32_d128_t64_pack";
+    pub const decay = "antfly_delta_f32_d128_t64_decay";
+    pub const innovation = "antfly_delta_f32_d128_t64_innovation";
+    pub const update = "antfly_delta_f32_d128_t64_update";
+};
+
+pub const GroupedRotary = struct {
+    pub const entry = "antfly_rotary_grouped_heads_bf16";
+    pub const threads = 256;
+};
+
 pub const bidirectional_delta_training_entries = .{
+    .rotary_grouped_bf16 = GroupedRotary.entry,
     .sdpa_hsd_bf16 = Bf16HeadMajorAttention.entry,
     .sdpa_hsd_bf16_score_vjp = Bf16HeadMajorAttention.score_vjp,
+    .rms_vec4 = VectorRowNorm.rms,
+    .depthwise_l2_vec4 = VectorRowNorm.depthwise,
     .row_norm_f32_vjp = "row_norm_f32_vjp",
     .activation_product_f32_vjp = "activation_product_f32_vjp",
     .add_low_rank_bf16 = "add_low_rank_bf16",
@@ -431,6 +460,11 @@ pub const bidirectional_delta_training_entries = .{
     .delta128_value_adjoint_f32 = "delta128_value_adjoint_f32",
     .delta128_key_adjoint_f32 = "delta128_key_adjoint_f32",
     .delta128_gate_adjoint_f32 = "delta128_gate_adjoint_f32",
+    .chunk_prefix = DeltaChunk.prefix,
+    .chunk_pack = DeltaChunk.pack,
+    .chunk_decay = DeltaChunk.decay,
+    .chunk_innovation = DeltaChunk.innovation,
+    .chunk_update = DeltaChunk.update,
 };
 pub const bidirectional_delta_training = nativeProfile("bidirectional_delta_training", "bidirectional_delta_training.ptx", "bidirectional_delta_training.cu", 80, bidirectional_delta_training_entries, &.{ "--fmad=false", "-std=c++17" });
 

@@ -353,3 +353,260 @@ extern "C" __global__ void antfly_sdpa_hsd_bf16_d256_score_vjp(
     }
 }
 // tile-codegen:end attention.hsd_bf16_vjp family
+
+// tile-codegen:begin normalization.vec4_warp_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
+struct AntflyRowMoments {
+    float square[4] = {}, dot[4] = {};
+    __device__ void add(unsigned j, float x, float dy) {
+        square[j] += x * x;
+        dot[j] += dy * x;
+    }
+    __device__ static float sum(const float* partial) {
+        float value = partial[0];
+        #pragma unroll
+        for (unsigned j = 1; j < 4; ++j) value += partial[j];
+        return warp_sum(value);
+    }
+    __device__ float inverse(float factor, float eps) const {
+        return rsqrtf(sum(square) * factor + eps);
+    }
+    __device__ float square_grad(float inv, unsigned divisor) const {
+        return (-0.5f * sum(dot)) * (inv * inv * inv) / divisor;
+    }
+    __device__ static float grad(float x, float dy, float inv, float dsq) {
+        return dy * inv + (2.0f * x) * dsq;
+    }
+};
+
+// The SiLU quotient is evaluated in F32 even when the normalized
+// activation and weighted product are published separately in BF16.
+__device__ static float antfly_vec4_silu(float v) { return v / (1.0f + expf(-v)); }
+__device__ static float antfly_vec4_rms_dy(
+    const float* gate, unsigned i, float seed, float w) {
+    return gate ? bf16(bf16(seed * antfly_vec4_silu(gate[i])) * w) : seed * w;
+}
+
+extern "C" __global__ void antfly_rms_bf16_vec4_warp_vjp(
+    const float* input, const float* weight, const float* dy, float* out,
+    unsigned width, float eps, float offset, const float* gate, float* dgate) {
+    const unsigned row = blockIdx.x * width;
+    const unsigned first = threadIdx.x * 4;
+    AntflyRowMoments moments;
+    for (unsigned base = first; base < width; base += 128) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const unsigned i = base + j;
+            const float d = dy ? antfly_vec4_rms_dy(gate, row+i, dy[row+i], weight[i] + offset) : 0.0f;
+            moments.add(j, input[row+i], d);
+        }
+    }
+    const float inv = moments.inverse(1.0f / width, eps);
+    const float dsq = dy ? moments.square_grad(inv, width) : 0.0f;
+    for (unsigned i = threadIdx.x; i < width; i += 32) {
+        const float x = input[row+i], w = weight[i] + offset;
+        const float weighted = gate ? bf16(bf16(x * inv) * w) : (x * inv) * w;
+        if (dy) {
+            const float d = antfly_vec4_rms_dy(gate, row+i, dy[row+i], w);
+            out[row+i] = bf16(moments.grad(x, d, inv, dsq));
+            if (gate) dgate[row+i] = bf16((dy[row+i] * weighted) * silu_grad(gate[row+i]));
+        } else out[row+i] = bf16(gate ? weighted * antfly_vec4_silu(gate[row+i]) : weighted);
+    }
+}
+
+extern "C" __global__ void antfly_causal_depthwise4_l2_d128_bf16_vec4_warp_vjp(
+    const float* x, const float* taps, float* out, const float* grad,
+    unsigned kh, unsigned vh, unsigned copies) {
+    const unsigned heads = 2 * kh + vh, width = heads * 128;
+    const unsigned head = blockIdx.x % heads, t = blockIdx.x / heads;
+    const unsigned channel = head * 128 + threadIdx.x * 4;
+    const unsigned start = t * width + channel;
+    const unsigned repeats = head < 2 * kh ? copies : 1;
+    const unsigned expanded = 2 * kh * copies + vh;
+    const unsigned first = head < 2 * kh ? head * copies : head + expanded - heads;
+    const unsigned base = (t * expanded + first) * 128 + threadIdx.x * 4;
+    const float scale = head < kh ? 0.088388346f : 1.0f;
+    float conv[4], z[4], sum[4] = {};
+    AntflyRowMoments moments;
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        conv[j] = bf16(antfly_causal_depthwise<true,false,false,false,4>(
+            x, taps, nullptr, t, channel+j, width, 4u, 0u));
+        z[j] = bf16(antfly_vec4_silu(conv[j]));
+        moments.add(j, z[j], 0.0f);
+    }
+    const float inv = head < 2 * kh ? moments.inverse(1.0f, 1e-6f) : 1.0f;
+    // Each repeated head has an independent normalization adjoint.
+    // Round each contribution before summing across the repeated axis.
+    for (unsigned r = 0; r < repeats; ++r) {
+        const unsigned row = base + r * 128;
+        if (!grad) {
+            #pragma unroll
+            for (unsigned j = 0; j < 4; ++j) out[row+j] = (z[j] * inv) * scale;
+            continue;
+        }
+        float dz[4];
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            dz[j] = grad[row+j] * scale;
+            moments.dot[j] = dz[j] * z[j];
+        }
+        const float dsq = head < 2 * kh ? moments.square_grad(inv, 1) : 0.0f;
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            sum[j] += bf16(moments.grad(z[j], dz[j], inv, dsq));
+    }
+    if (grad) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            out[start+j] = bf16(bf16(sum[j]) * silu_grad(conv[j]));
+    }
+}
+// tile-codegen:end normalization.vec4_warp_vjp family
+
+// tile-codegen:begin recurrence.delta_chunk family (do not edit; run: zig build tile-kernel-codegen -- --write)
+namespace delta_chunk {
+constexpr unsigned T = 64, D = 128;
+static_assert(T == 64 && D == 2*T);
+
+// One warp covers a chunk. For many independent rows, the second
+// half starts with the carry from the first half before its scan.
+extern "C" __global__ void antfly_delta_f32_d128_t64_prefix(
+    const float* a, const float* b, const float* log_a, const float* bias,
+    float2* gates, float* prefix, unsigned n, unsigned heads) {
+    const unsigned h = blockIdx.x % heads, base = blockIdx.x / heads * T;
+    const unsigned lane = threadIdx.x;
+    __shared__ float s[T];
+    #pragma unroll
+    for (unsigned j = lane; j < T; j += 32) {
+        const unsigned i = (base+j)*heads+h;
+        float g = 0.0f;
+        if (base+j < n) {
+            const float v = a[i] + bias[h];
+            g = -expf(log_a[h]) * (v > 20.0f ? v : log1pf(expf(v)));
+            gates[i] = make_float2(expf(g), bf16(sigmoid(b[i])));
+        }
+        s[j] = g;
+    }
+    __syncwarp();
+    const unsigned span = gridDim.x > 32 ? 32 : T;
+    for (unsigned start = 0; start < T; start += span) {
+        if (start && lane == 0) s[start] += s[start-1];
+        __syncwarp();
+        for (unsigned stride = 1; stride < span; stride *= 2) {
+            const unsigned middle = start + 2*(lane & ~(stride-1)) + stride;
+            if (lane < span/2) s[middle + lane%stride] += s[middle-1];
+            __syncwarp();
+        }
+    }
+    for (unsigned j = lane; j < T; j += 32) prefix[blockIdx.x*T+j] = s[j];
+}
+
+// Q already includes its head scale. Pad all four operands with
+// zeros so a partial chunk has an identity tail in the unit solve.
+extern "C" __global__ void antfly_delta_f32_d128_t64_pack(
+    const float* qkv, const float2* gates, float* q, float* k, float* kb, float* vb,
+    float* state, float* system, float** tables, unsigned first, unsigned n, unsigned kh, unsigned vh) {
+    const unsigned h = blockIdx.x/T, t = first + blockIdx.x%T, c = threadIdx.x;
+    const unsigned i = blockIdx.x*D + c;
+    if (first == 0) {
+        state[2*i] = 0.0f;
+        state[2*i+1] = 0.0f;
+        if (c == 0 && blockIdx.x%T == 0) {
+            tables[h] = system + h*T*T;
+            tables[vh+h] = kb + h*T*D;
+            tables[2*vh+h] = vb + h*T*D;
+        }
+    }
+    if (t >= n) { q[i] = k[i] = kb[i] = vb[i] = 0.0f; return; }
+    const unsigned base = t*(2*kh+vh)*D + c;
+    const unsigned j = base + h/(vh/kh)*D;
+    const float beta = gates[t*vh+h].y;
+    q[i] = qkv[j];
+    k[i] = qkv[j+kh*D];
+    kb[i] = k[i]*beta;
+    vb[i] = qkv[base+(2*kh+h)*D]*beta;
+}
+
+// Read the state with decayed Q and beta*K, write it with K
+// decayed to the chunk end. Form both causal matrices in place.
+extern "C" __global__ void antfly_delta_f32_d128_t64_decay(
+    const float* prefix, float* q, float* k, float* kb, float* system, float* att) {
+    const unsigned row = blockIdx.x, c = threadIdx.x, i = row*D+c;
+    const float* s = prefix + row/T*T;
+    const float g = prefix[row], d = expf(g);
+    q[i] *= d;
+    kb[i] *= d;
+    k[i] *= expf(s[T-1] - g);
+    if (c < T) {
+        const unsigned j = row*T+c;
+        const float pair = c <= row%T ? expf(g - s[c]) : 0.0f;
+        system[j] *= pair;
+        att[j] *= pair;
+    }
+}
+
+extern "C" __global__ void antfly_delta_f32_d128_t64_innovation(float* values, const float* prediction) {
+    const unsigned i = blockIdx.x*D + threadIdx.x;
+    values[i] -= prediction[i];
+}
+
+extern "C" __global__ void antfly_delta_f32_d128_t64_update(
+    const float* inter, const float* intra, const float* prefix, const float* delta,
+    float* state, float* core, unsigned first, unsigned n, unsigned heads) {
+    const unsigned h = blockIdx.x/T, t = first + blockIdx.x%T, c = threadIdx.x;
+    const unsigned i = blockIdx.x*D+c;
+    if (t < n) core[(t*heads+h)*D+c] = inter[i] + intra[i];
+    const float decay = expf(prefix[(h+1)*T-1]);
+    #pragma unroll
+    for (unsigned j = 2*i; j < 2*i+2; ++j) state[j] = state[j] * decay + delta[j];
+}
+} // namespace delta_chunk
+// tile-codegen:end recurrence.delta_chunk family
+
+// tile-codegen:begin reduce.rotary.grouped_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+static __device__ float antfly_grouped_phase(
+    const unsigned* positions, unsigned token_count, unsigned chunk, unsigned d,
+    unsigned head_dim, float theta, unsigned section_height, unsigned section_width) {
+    const unsigned chunks_per_token = 1;
+    const float freq_scale = 1.0f;
+    unsigned int rotary_pairs = head_dim / 2u;
+    unsigned int pair = d < rotary_pairs ? d : d - rotary_pairs;
+    unsigned int axis = 0u;
+    if ((pair % 3u) == 1u && pair < section_height * 3u) {
+        axis = 1u;
+    } else if ((pair % 3u) == 2u && pair < section_width * 3u) {
+        axis = 2u;
+    }
+    unsigned int token = chunk / chunks_per_token;
+    unsigned int position = positions[axis * token_count + token];
+    float exponent = (2.0f * (float)pair) / (float)head_dim;
+    float frequency = 1.0f / powf(theta, exponent);
+    float angle = (float)position * freq_scale * frequency;
+    return angle;
+}
+
+extern "C" __global__ void antfly_rotary_grouped_heads_bf16(
+    const float* x, float* y, const unsigned* positions,
+    unsigned n, unsigned heads, unsigned repeat, unsigned dim, unsigned rotary,
+    float theta, unsigned height, unsigned width, unsigned inverse) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * heads * dim) return;
+    const unsigned d = i % dim, h = (i / dim) % heads, t = i / (dim * heads);
+    const unsigned first = (h * repeat * n + t) * dim + d;
+    const int half_dim = (int)rotary / 2;
+    const int shift = d < rotary / 2 ? half_dim : -half_dim;
+    float u = 0.0f, v = 0.0f;
+    for (unsigned j = 0; j < (inverse ? repeat : 1u); ++j) {
+        const unsigned k = inverse ? first + j * n * dim : i;
+        u += x[k];
+        if (d < rotary) v += x[k + shift];
+    }
+    if (d < rotary) {
+        const float a = antfly_grouped_phase(positions, n, t, d, rotary, theta, height, width);
+        const float partner = (shift > 0) != (inverse != 0) ? -v : v;
+        u = bf16(bf16(u) * bf16(cosf(a))) + bf16(bf16(partner) * bf16(sinf(a)));
+    }
+    if (inverse) y[i] = bf16(u);
+    else for (unsigned j = 0; j < repeat; ++j) y[first + j * n * dim] = bf16(u);
+}
+// tile-codegen:end reduce.rotary.grouped_bf16 family

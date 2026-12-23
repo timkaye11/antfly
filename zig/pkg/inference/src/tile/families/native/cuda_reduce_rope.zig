@@ -38,6 +38,48 @@ pub const mrope_phase =
     \\    float angle = (float)position * freq_scale * frequency;
 ;
 
+/// Head-major BF16 training layout and its transpose. Share the serving
+/// phase calculation, including the reciprocal after the positive power.
+pub const grouped_training = struct {
+    const plan = @import("../../cuda_standalone.zig").GroupedRotary;
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\static __device__ float antfly_grouped_phase(
+        \\    const unsigned* positions, unsigned token_count, unsigned chunk, unsigned d,
+        \\    unsigned head_dim, float theta, unsigned section_height, unsigned section_width) {
+        \\    const unsigned chunks_per_token = 1;
+        \\    const float freq_scale = 1.0f;
+        \\{{phase}}
+        \\    return angle;
+        \\}
+        \\
+        \\extern "C" __global__ void {{entry}}(
+        \\    const float* x, float* y, const unsigned* positions,
+        \\    unsigned n, unsigned heads, unsigned repeat, unsigned dim, unsigned rotary,
+        \\    float theta, unsigned height, unsigned width, unsigned inverse) {
+        \\    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        \\    if (i >= n * heads * dim) return;
+        \\    const unsigned d = i % dim, h = (i / dim) % heads, t = i / (dim * heads);
+        \\    const unsigned first = (h * repeat * n + t) * dim + d;
+        \\    const int half_dim = (int)rotary / 2;
+        \\    const int shift = d < rotary / 2 ? half_dim : -half_dim;
+        \\    float u = 0.0f, v = 0.0f;
+        \\    for (unsigned j = 0; j < (inverse ? repeat : 1u); ++j) {
+        \\        const unsigned k = inverse ? first + j * n * dim : i;
+        \\        u += x[k];
+        \\        if (d < rotary) v += x[k + shift];
+        \\    }
+        \\    if (d < rotary) {
+        \\        const float a = antfly_grouped_phase(positions, n, t, d, rotary, theta, height, width);
+        \\        const float partner = (shift > 0) != (inverse != 0) ? -v : v;
+        \\        u = bf16(bf16(u) * bf16(cosf(a))) + bf16(bf16(partner) * bf16(sinf(a)));
+        \\    }
+        \\    if (inverse) y[i] = bf16(u);
+        \\    else for (unsigned j = 0; j < repeat; ++j) y[first + j * n * dim] = bf16(u);
+        \\}
+        \\
+    , .{ .phase = mrope_phase, .entry = plan.entry });
+};
+
 pub const source_1 =
     \\extern "C" __global__ void antfly_qwen3vl_mrope_f32(ANTFLY_CUDA_QWEN3VL_MROPE_F32_PARAMS) {
     \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;

@@ -964,6 +964,86 @@ Flash default BF16, forward-only BF16 and FP32 controls reproduced all
 three replay adapters preserved all six held-out decisions, with
 maximum absolute probability drift below 3.66e-5.
 
+##### BF16 decoder replay
+
+Set `ANTFLY_CUDA_TRAINING_BF16_DECODER=1` with `vision_precision=bf16`
+to test the [shared CUDA decoder schedule](CUDA.md). The report should
+show `bf16_decoder`, `online_bf16_attention` and `online_bf16_backward`.
+This selects both online attention passes. The default projection
+gradient order and vision attention backend stay unchanged.
+
+**All 192 compiled decoder block comparisons matched** in the
+[GB10 measurements](cuda-gb10-decider-bf16-decoder.json). We started
+the native and publisher decoders from identical native embeddings,
+then propagated their outputs independently. A separate local check
+reset both implementations to the same input at every block. Both
+checks gave zero relative L2 error at every block on these requests.
+The table shows accumulated error before the final normalization.
+
+| Request | Tokens | Blocks | Previous final error | Revised final error |
+| --- | ---: | ---: | ---: | ---: |
+| Flash, two pages | 287 | 32 | 2.76% | 0% |
+| Flash, OCR | 217 | 32 | 1.65% | 0% |
+| 27B, two pages | 287 | 64 | 7.24% | 0% |
+| 27B, OCR | 217 | 64 | 9.69% | 0% |
+
+Three controlled experiments isolated the changes.
+
+* With publisher projections, the 64-token triangular solves eliminated
+  17,114 differing BF16 recurrent outputs on Flash and 54,261 on 27B.
+  All 144 reconstructed recurrent blocks matched. The shared rotary
+  phase calculation also matched Q and K and all 48 reconstructed
+  full-attention blocks on the same two requests.
+* Classic BF16 GEMM still produced six different values across five
+  Flash gate projections with 32 output channels. Binding a 32 MiB
+  workspace removed all six differences in the projection probe.
+  On OCR, one changed value at layer 12 affected 40,162 block outputs.
+* Backward still uses the striped tokenwise state adjoint. Publishing
+  each repeated Q/K gradient before folding the group improved all 144
+  matched mixed-projection gradient comparisons. Mean relative L2 fell
+  from 0.174% to 0.0060% on Flash and from 0.153% to 0.0061% on 27B.
+  This check used publisher recurrent outputs and random BF16 seeds.
+
+The precision schedule has a runtime cost. At 217 tokens on GB10 the
+fused gated RMS kernels took 13–20 µs versus 31–60 µs previously. Wide
+RMS took 17–34 µs versus 6–11 µs, and depthwise normalization took
+42–56 µs versus 25–32 µs. These are isolated CUDA event timings.
+
+**Changing only the vision input still produces substantial drift.**
+At the initial weights we compared the native image embeddings with
+the publisher vision encoder. Every non-image position matched. We then
+ran the same publisher decoder twice, once with each set of embeddings.
+The last column measures relative L2 across all tokens after the final
+block, before the last normalization.
+
+| Request | Image embeddings | Publisher decoder output |
+| --- | ---: | ---: |
+| Flash, two pages | 12.54% | 15.21% |
+| Flash, OCR | 3.09% | 5.07% |
+| 27B, two pages | 3.39% | 15.75% |
+| 27B, OCR | 5.48% | 18.25% |
+
+**Keep the decoder switch experimental.** On the independent vision
+LoRA trajectories, the 5% limit applies to the dense gradient and both
+factors at every step. The previous column uses online BF16 attention
+forward and backward alone. Each run is checked at its own pre-update
+weights. Peak memory covers native training allocations.
+
+| Fixture | Failed steps | Previous worst | Decoder worst | Decoder peak GiB |
+| --- | --- | ---: | ---: | ---: |
+| Flash OCR | 1, 3, 4, 6 | 58.40% | 58.37% | 11.20 |
+| Flash split request, 40% teacher | 1, 2 | 22.03% | 18.94% | 9.01 |
+| 27B OCR | 1, 3, 4, 6 | 425.59% | 165.01% | 53.34 |
+
+On 27B the first dense gradient error rose from 108.13% to 147.09%.
+At step three the LoRA A gradient had cosine −0.865 with the publisher.
+Both OCR jobs retained zero gradients on text-only steps 2 and 5.
+Independent CPU replay of all 14 updates reproduced factor gradients
+and AdamW weights within 1.12e-8. The two Flash BF16 controls and the
+FP32 control reproduced all 37 saved tensor files and every step loss.
+Merge and reload preserved all six held-out decisions across the three
+adapters, with maximum absolute probability drift below 3.22e-5.
+
 #### Publisher BF16 vision training
 
 For applications that need the publisher's BF16 backward pass,
@@ -1580,9 +1660,10 @@ Keep the downloaded data, input examples and individual predictions local.
 1. Test on adjudicated routing examples with representative class
    frequencies and a separate calibration set. Verify near-threshold
    decisions on the actual deployed inference path after every merge.
-2. Trace the first divergent activations on the two-page task for
-   both cuDNN and the CUDA fallback. Keep both paths opt-in and
-   check every update against both references.
+2. Compare the vision patch embedding, each vision block and the merger
+   on the same two-page and OCR inputs, starting with the first Flash
+   image embedding mismatch. Compare cuDNN and the CUDA fallback with
+   the same publisher activations and check every update.
 3. Reduce the native BF16 vision gradient errors on image-bearing
    steps before enabling that precision by default.
 

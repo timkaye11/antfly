@@ -24,6 +24,8 @@ const cuda = @import("cuda_compute.zig");
 const embedded = @import("embedded_module.zig");
 const catalog = @import("../../tile/cuda_standalone.zig");
 const OnlineAttention = catalog.Bf16HeadMajorAttention;
+const VectorRowNorm = catalog.VectorRowNorm;
+const Chunk = catalog.DeltaChunk;
 const CT = ops.CT;
 const tensor = cuda.tensorFromCt;
 const Program = embedded.EmbeddedModule(struct {
@@ -39,6 +41,8 @@ pub const Device = struct {
     decoder_autograd_order: bool = false,
     online_bf16_attention: bool = false,
     online_bf16_backward: bool = false,
+    bf16_decoder: bool = false,
+    projection_workspace: ?CT = null,
     vision_sdpa: bool = false,
     program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),
@@ -84,6 +88,7 @@ pub const Device = struct {
         return d;
     }
     pub fn deinit(d: *Device) void {
+        if (d.projection_workspace) |workspace| d.cb.free(workspace);
         d.program.deinit(&d.compute.ctx);
     }
 };
@@ -275,6 +280,30 @@ pub const Frame = struct {
             try check(b, n);
             return f.publish(try f.own(try f.d.cb.linear(x, w, b, m, k, n)));
         }
+        if (f.d.bf16_decoder and f.narrow() != 0 and tensor(w).dtype == .bf16) {
+            // The classic BF16-output GEMM can select a different reduction
+            // from the general inference projection. Widen only after it
+            // has published the result. Both temporaries stay on this stream.
+            const weight = tensor(w);
+            if (weight.quant_type != null or weight.buffer.len < try std.math.mul(usize, count(w), 2)) return error.InvalidShape;
+            const c = f.d.compute;
+            const blas = try cuda.trainingBlas(c);
+            const out = try f.alloc(m, n);
+            const packed_out = try f.alloc(m, (n + 1) / 2);
+            defer f.release(packed_out);
+            const input = (try cuda.stageBf16ActivationForCublasLt(c, tensor(x), m, k)) orelse return error.CudaKernelUnavailable;
+            // Workspace capacity affects the reduction chosen for narrow
+            // projections. Bind it only for this GEMM, but keep its backing
+            // alive across frames for reuse on the training stream.
+            const arithmetic = @import("libraries.zig").MatmulArithmetic.bf16_reduced;
+            const major = c.ctx.info.compute_major;
+            const bytes = try arithmetic.workspaceBytes(major);
+            if (f.d.projection_workspace == null)
+                f.d.projection_workspace = f.take(try f.alloc(1, bytes / @sizeOf(f32)));
+            try blas.linearBf16(c.ctx.stream, @ptrFromInt(ptr(packed_out)), @ptrFromInt(input.ptr), @ptrFromInt(weight.buffer.ptr), m, k, n, arithmetic, @ptrFromInt(ptr(f.d.projection_workspace)), bytes, major, .{});
+            try c.scalar_clamp_kernel.widen16Bit(&c.ctx, ptr(packed_out), ptr(out), m * n, true);
+            return out;
+        }
         return f.publish(try f.own(try f.d.cb.linearNoBias(x, w, m, k, n)));
     }
     pub fn inputGrad(f: *Frame, dy: CT, w: CT, m: usize, k: usize, n: usize) !CT {
@@ -308,7 +337,22 @@ pub const Frame = struct {
     pub fn norm(f: *Frame, x: CT, w: CT, b: ?CT, dy: ?CT, width: usize, eps: f32, offset: f32) !CT {
         return f.normImpl(x, w, b, dy, width, eps, offset, false);
     }
+    fn vectorRms(f: *Frame, x: CT, w: CT, dy: ?CT, width: usize, eps: f32, offset: f32, gate: ?CT) !struct { CT, ?CT } {
+        const n = count(x);
+        try check(x, n);
+        try check(w, width);
+        if (dy) |g| try check(g, n);
+        if (gate) |z| try check(z, n);
+        if (width % VectorRowNorm.elements != 0 or n % width != 0) return error.InvalidShape;
+        const out = try f.alloc(n / width, width);
+        const dz = if (gate != null and dy != null) try f.alloc(n / width, width) else null;
+        try f.launch(.rms_vec4, n / width, VectorRowNorm.threads, .{ ptr(x), ptr(w), ptr(dy), ptr(out), try size(width), eps, offset, ptr(gate), ptr(dz) });
+        return .{ out, dz };
+    }
     fn normImpl(f: *Frame, x: CT, w: CT, b: ?CT, dy: ?CT, width: usize, eps: f32, offset: f32, gated: bool) !CT {
+        // Affine LayerNorm and scalar tails keep their existing schedules.
+        if (f.d.bf16_decoder and f.narrow() != 0 and b == null and !gated and width % VectorRowNorm.elements == 0)
+            return (try f.vectorRms(x, w, dy, width, eps, offset, null))[0];
         const n = count(x);
         try check(x, n);
         try check(w, width);
@@ -445,6 +489,11 @@ pub const Frame = struct {
         const big = p.n * p.heads * p.dim;
         try check(x, if (inverse) big else len);
         const out = try f.alloc(p.n, if (inverse) h * p.dim else p.heads * p.dim);
+        if (f.d.bf16_decoder and f.narrow() != 0 and p.height >= 0 and rot != 0) {
+            const threads = catalog.GroupedRotary.threads;
+            try f.launch(.rotary_grouped_bf16, (len + threads - 1) / threads, threads, .{ ptr(x), ptr(out), ptr(p.pos), try size(p.n), try size(h), try size(p.heads / h), try size(p.dim), try size(rot), p.theta, p.height, p.width, @as(u32, @intFromBool(inverse)) });
+            return out;
+        }
         try f.launch(.rotary_grouped_heads_f32, blocks(len), 256, .{ ptr(x), ptr(out), ptr(p.pos), try size(p.n), try size(h), try size(p.heads / h), try size(p.dim), try size(rot), p.theta, p.height, p.width, @as(u32, @intFromBool(inverse)), f.narrow() });
         return out;
     }
@@ -683,6 +732,74 @@ pub const Frame = struct {
     }
 
     pub const Delta = struct { n: usize, kh: usize, vh: usize, mixed: CT, z: CT, b: CT, a: CT, conv: CT, log_a: CT, bias: CT, w: CT, eps: f32 };
+
+    /// Compute one chunk across all value heads. The two unit lower solves
+    /// share L = I + tril(decay * (beta K) K^T, -1). Their solutions produce
+    /// the value update and the read from the preceding chunk's state.
+    fn chunkDelta(f: *Frame, p: Delta, qkv: CT, gates: CT, prefix: CT, core: CT, keys: u32) !void {
+        const t = Chunk.rows;
+        const d = Chunk.dim;
+        const h = p.vh;
+        const rows = try size(p.n);
+        const heads = try size(h);
+
+        // All operands are contiguous batches. Retain the state across
+        // chunks and reuse the remaining planes on the same stream.
+        const state = try f.alloc(h * d, d);
+        defer f.release(state);
+        const tmp = try f.alloc(h * d, d);
+        defer f.release(tmp);
+        const q = try f.alloc(h * t, d);
+        defer f.release(q);
+        const k = try f.alloc(h * t, d);
+        defer f.release(k);
+        const kb = try f.alloc(h * t, d);
+        defer f.release(kb);
+        const vb = try f.alloc(h * t, d);
+        defer f.release(vb);
+        const system = try f.alloc(h * t, t);
+        defer f.release(system);
+        const weights_qk = try f.alloc(h * t, t);
+        defer f.release(weights_qk);
+        const tables = try f.alloc(3 * h, @sizeOf(u64) / @sizeOf(f32));
+        defer f.release(tables);
+        const c = f.d.compute;
+        const blas = try cuda.trainingBlas(c);
+        const stream = c.ctx.stream;
+        var first: usize = 0;
+        while (first < p.n) : (first += t) {
+            const start = try size(first);
+            const decay = ptr(prefix) + first * h * @sizeOf(f32);
+            try f.launch(.chunk_pack, h * t, d, .{
+                ptr(qkv), ptr(gates), ptr(q), ptr(k), ptr(kb), ptr(vb), ptr(state), ptr(system), ptr(tables), start, rows, keys, heads,
+            });
+            try blas.batched(stream, @ptrFromInt(ptr(system)), @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(k)), h, t, d, t, false, true);
+            try blas.batched(stream, @ptrFromInt(ptr(weights_qk)), @ptrFromInt(ptr(q)), @ptrFromInt(ptr(k)), h, t, d, t, false, true);
+            try f.launch(.chunk_decay, h * t, d, .{ decay, ptr(q), ptr(k), ptr(kb), ptr(system), ptr(weights_qk) });
+            for (1..3) |table| {
+                const rhs = ptr(tables) + table * h * @sizeOf(u64);
+                try blas.solveUnitLowerBatchedF32(stream, @ptrFromInt(ptr(tables)), @ptrFromInt(rhs), h, t, d);
+            }
+            // The prediction consumes kb. Reuse it for inter-chunk output,
+            // then reuse Q for the intra-chunk contribution.
+            try blas.batched(stream, @ptrFromInt(ptr(tmp)), @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(state)), h, t, d, d, false, false);
+            try f.launch(.chunk_innovation, h * t, d, .{ ptr(vb), ptr(tmp) });
+            try blas.batched(stream, @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(q)), @ptrFromInt(ptr(state)), h, t, d, d, false, false);
+            try blas.batched(stream, @ptrFromInt(ptr(q)), @ptrFromInt(ptr(weights_qk)), @ptrFromInt(ptr(vb)), h, t, t, d, false, false);
+            try blas.batched(stream, @ptrFromInt(ptr(tmp)), @ptrFromInt(ptr(k)), @ptrFromInt(ptr(vb)), h, d, t, d, true, false);
+            try f.launch(.chunk_update, h * t, d, .{ ptr(kb), ptr(q), decay, ptr(tmp), ptr(state), ptr(core), start, rows, heads });
+        }
+    }
+    fn depthwiseL2(f: *Frame, p: Delta, conv: CT, qkv: CT, grad: ?CT, copies: usize) !void {
+        const grid = p.n * (2 * p.kh + p.vh);
+        const keys = try size(p.kh);
+        const values = try size(p.vh);
+        if (f.d.bf16_decoder and f.narrow() != 0) {
+            try f.launch(.depthwise_l2_vec4, grid, VectorRowNorm.threads, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values, try size(copies) });
+        } else {
+            try f.launch(.causal_depthwise4_l2_f32_vjp, grid, 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values, f.narrow() });
+        }
+    }
     /// dy is the cotangent of the gated, normalized recurrent output.
     pub fn delta(f: *Frame, p: Delta, dy: ?CT) !union(enum) { output: CT, grad: [4]CT } {
         const n = p.n;
@@ -698,12 +815,21 @@ pub const Frame = struct {
         try check(conv, width * 4);
         try check(p.log_a, vh);
         try check(p.bias, vh);
-        const qkv = try f.alloc(n, width);
+        // Forward can share normalized Q/K. Backward needs separate
+        // cotangents at the cast between repeat_interleave and L2 norm.
+        const precise = f.d.bf16_decoder and f.narrow() != 0;
+        const copies = if (precise and dy != null) vh / kh else 1;
+        const scan_keys = kh * copies;
+        const scan_width = (2 * scan_keys + vh) * 128;
+        const qkv = try f.alloc(n, scan_width);
         const gates = try f.alloc(n * vh, 2);
         const core = try f.alloc(n * vh, 128);
-        const residual = try f.alloc(n * vh, 128);
+        const chunks = (n + Chunk.rows - 1) / Chunk.rows;
+        const prefix = if (precise) try f.alloc(chunks * vh, Chunk.rows) else null;
+        defer if (prefix) |s| f.release(s);
+        const residual = if (!precise or dy != null) try f.alloc(n * vh, 128) else null;
         const rows = try size(n);
-        const keys = try size(kh);
+        const keys = try size(scan_keys);
         const values = try size(vh);
         const plan = if (dy == null) &f.d.delta_forward else &f.d.delta_backward;
         var dz: CT = undefined;
@@ -714,13 +840,30 @@ pub const Frame = struct {
         var db: CT = undefined;
         var dx: CT = undefined;
         for (plan.steps()) |step| switch (step.op) {
-            .depthwise_l2 => try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(null), keys, values, f.narrow() }),
-            .delta_gates => try f.launch(.delta_gates_f32, blocks(n * vh), 256, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), values, try size(n * vh), f.narrow() }),
-            .delta_scan => try f.launch(.delta128_innovation_f32, vh * 128, 32, .{ ptr(qkv), ptr(gates), ptr(core), ptr(residual), rows, keys, values }),
+            .depthwise_l2 => try f.depthwiseL2(p, conv, qkv, null, copies),
+            .delta_gates => if (prefix) |s| {
+                try f.launch(.chunk_prefix, chunks * vh, Chunk.rows / 2, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), ptr(s), rows, values });
+            } else {
+                try f.launch(.delta_gates_f32, blocks(n * vh), 256, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), values, try size(n * vh), f.narrow() });
+            },
+            .delta_scan => {
+                // The bounded reverse scan needs the unscaled prediction
+                // error. Reconstruct it directly, including zero beta.
+                if (residual != null)
+                    try f.launch(.delta128_innovation_f32, vh * 128, 32, .{ ptr(qkv), ptr(gates), ptr(core), ptr(residual), rows, keys, values });
+                if (prefix) |s| try f.chunkDelta(p, qkv, gates, s, core, keys);
+            },
             .gated_rms, .gated_rms_vjp => {
                 // Delta accumulation and normalization reductions stay in
                 // F32. The recurrent gate has its own F32 SiLU boundary.
                 const published = try f.publish(core);
+                if (precise) {
+                    const result = try f.vectorRms(published, p.w, dy, 128, p.eps, 0, p.z);
+                    if (step.op == .gated_rms) return .{ .output = result[0] };
+                    dc = result[0];
+                    dz = result[1].?;
+                    continue;
+                }
                 const normed = try f.normImpl(published, p.w, null, null, 128, p.eps, 0, true);
                 const result = try f.activateImpl(.silu, p.z, normed, dy, true);
                 if (step.op == .gated_rms) return .{ .output = result[0] };
@@ -730,25 +873,27 @@ pub const Frame = struct {
             .delta_scan_vjp => {
                 // One striped operation. Each key adjoint consumes its value
                 // adjoint before the next stripe reuses the state workspace.
-                grad = try f.alloc(n, width);
+                grad = try f.alloc(n, scan_width);
                 dg = try f.alloc(n * vh, 128);
                 da = try f.alloc(n, vh);
                 db = try f.alloc(n, vh);
                 dx = try f.alloc(n, width);
-                const group = vh / kh;
-                const stripe = @min(kh, @max(1, (256 * 1024 * 1024) / (n * group * 128 * 128 * 4)));
+                const group = vh / scan_keys;
+                const stripe = @min(scan_keys, @max(1, (256 * 1024 * 1024) / (n * group * 128 * 128 * 4)));
                 const ds = try f.alloc(n * stripe * group, 128 * 128);
                 var start: usize = 0;
-                while (start < kh) : (start += stripe) {
-                    const heads = @min(kh - start, stripe);
+                while (start < scan_keys) : (start += stripe) {
+                    const heads = @min(scan_keys - start, stripe);
                     try f.launch(.delta128_value_adjoint_f32, heads * group * 128, 32, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(ds), ptr(grad), rows, keys, values, try size(start * group) });
                     try f.launch(.delta128_key_adjoint_f32, heads * 128, 128, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(residual), ptr(ds), ptr(grad), ptr(dg), rows, keys, values, try size(start * group) });
                 }
             },
             .delta_gates_vjp => try f.launch(.delta128_gate_adjoint_f32, n * vh, 128, .{ ptr(p.a), ptr(p.log_a), ptr(p.bias), ptr(gates), ptr(residual), ptr(dg), ptr(grad), ptr(da), ptr(db), keys, values, f.narrow() }),
             .depthwise_l2_vjp => {
-                try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values, f.narrow() });
-                try f.launch(.causal_depthwise4_f32_adjoint, blocks(n * width), 256, .{ ptr(grad), ptr(conv), ptr(dx), try size(width), try size(n * width) });
+                // The vector kernel folds expanded heads into the now dead
+                // QKV buffer. The original schedule updates grad in place.
+                try f.depthwiseL2(p, conv, qkv, grad, copies);
+                try f.launch(.causal_depthwise4_f32_adjoint, blocks(n * width), 256, .{ ptr(if (precise) qkv else grad), ptr(conv), ptr(dx), try size(width), try size(n * width) });
             },
             else => return error.InvalidTrainingGraph,
         };

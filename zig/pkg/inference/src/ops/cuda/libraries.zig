@@ -77,6 +77,7 @@ pub const CublasLtMatmulHeuristicResult = extern struct {
 const SetWorkspaceFn = *const fn (CublasHandle, ?*anyopaque, usize) callconv(.c) CublasStatus;
 const SscalFn = *const fn (CublasHandle, c_int, *const f32, *anyopaque, c_int) callconv(.c) CublasStatus;
 const SgemmBatchedFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, *const anyopaque, c_int, *const f32, *anyopaque, c_int, c_int) callconv(.c) CublasStatus;
+const StrsmBatchedFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, *const anyopaque, c_int, c_int) callconv(.c) CublasStatus;
 const GemmBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, *const anyopaque, c_int, c_int, *const f32, *anyopaque, c_int, c_int, c_int, c_int, c_int) callconv(.c) CublasStatus;
 const GemmStridedBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, i64, *const anyopaque, c_int, c_int, i64, *const f32, *anyopaque, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) CublasStatus;
 const GemmExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, *const anyopaque, c_int, c_int, *const f32, *anyopaque, c_int, c_int, c_int, c_int) callconv(.c) CublasStatus;
@@ -116,6 +117,7 @@ const CublasTable = struct {
     setWorkspace: ?SetWorkspaceFn = null,
     sscal: ?SscalFn = null,
     sgemmBatched: ?SgemmBatchedFn = null,
+    strsmBatched: ?StrsmBatchedFn = null,
     gemmGroupedBatchedEx: ?*const fn (CublasHandle, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const f32, *const anyopaque, c_int, [*]const c_int, *const anyopaque, c_int, [*]const c_int, [*]const f32, *anyopaque, c_int, [*]const c_int, c_int, [*]const c_int, c_int) callconv(.c) CublasStatus = null,
     gemmBatchedEx: ?GemmBatchedExFn = null,
     gemmEx: ?GemmExFn = null,
@@ -211,6 +213,7 @@ const CublasLibrary = struct {
                 .setWorkspace = lib.lookup(SetWorkspaceFn, "cublasSetWorkspace_v2"),
                 .sscal = lib.lookup(SscalFn, "cublasSscal_v2"),
                 .sgemmBatched = lib.lookup(SgemmBatchedFn, "cublasSgemmBatched"),
+                .strsmBatched = lib.lookup(StrsmBatchedFn, "cublasStrsmBatched"),
                 .gemmGroupedBatchedEx = lib.lookup(@typeInfo(@FieldType(CublasTable, "gemmGroupedBatchedEx")).optional.child, "cublasGemmGroupedBatchedEx"),
                 .gemmBatchedEx = lib.lookup(GemmBatchedExFn, "cublasGemmBatchedEx"),
                 .gemmStridedBatchedEx = lib.lookup(GemmStridedBatchedExFn, "cublasGemmStridedBatchedEx"),
@@ -652,6 +655,24 @@ pub const Cublas = struct {
         const alpha: f32 = 1;
         const beta: f32 = 0;
         try check(self.library.fns.sgemmStridedBatched(self.handle, if (rhs_transposed) CUBLAS_OP_T else CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, rhs, lb, sb, lhs, la, sa, &beta, output, lc, sc, count));
+        self.calls +|= 1;
+    }
+
+    /// In-place row-major B = inverse(L) B, where L is unit lower triangular.
+    /// Both arguments point to device arrays of independent matrix pointers.
+    pub fn solveUnitLowerBatchedF32(self: *Cublas, stream: ?*anyopaque, lower: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, columns: usize) !void {
+        const solve = self.library.fns.strsmBatched orelse return error.UnsupportedCublasTriangularSolve;
+        const n = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
+        const m = std.math.cast(c_int, columns) orelse return error.InvalidCublasShape;
+        const count = std.math.cast(c_int, batches) orelse return error.InvalidCublasShape;
+        if (@min(m, n, count) <= 0) return error.InvalidCublasShape;
+        try self.bindStream(stream);
+        const one: f32 = 1;
+        // cuBLAS sees B^T L^T, a right-side solve with an upper triangle.
+        const right = 1;
+        const upper = 1;
+        const unit = 1;
+        try check(solve(self.handle, right, upper, CUBLAS_OP_N, unit, m, n, &one, lower, n, rhs, m, count));
         self.calls +|= 1;
     }
 
