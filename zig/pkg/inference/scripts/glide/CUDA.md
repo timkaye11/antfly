@@ -1128,10 +1128,25 @@ records `bf16_vision`, `bf16_decoder`, `vision_byte_welford` and
 * Zig generates axial inverse frequencies with separate F32 exponent,
   power and reciprocal rounding. The shared grouped rotary program
   keeps the axial products in F32. Attention runs independently per
-  image. The head-major Flash schedule traverses 128 keys at width 64
-  and 64 keys at width 72. Padding the latter to 128 channels is local
-  to the MMA tile. The training tape retains the dense F32 attention
-  adjoint for trainable vision blocks.
+  image. The head-major Flash schedule gives each warp 16 queries and
+  carries its scores and output in registers. It traverses keys in
+  reverse tiles of 128 at width 64 and 64 at width 72. The last K16
+  fragment at width 72 reads eight channels and supplies eight zeros.
+  On SM121 with 16 heads and 129–192 rows at width 72, the publisher
+  uses two independent 128-key partitions. The warp combines their
+  FP32 outputs with log-sum-exp weights before BF16 publication.
+* The report identifies this path as `cuda_hsd_flash_bf16_replay`.
+  The training graph saves packed BF16 Q, K, V and output plus a single
+  FP32 log normalizer per row and head. It replays the score and
+  probability gradients in batches of heads using the same scratch
+  limits as the decoder. Flash uses the FP32 probability for the score
+  derivative and BF16 probabilities for the value derivative. It
+  publishes the unscaled score derivative in BF16 and applies the
+  attention scale to the FP32 Q and K products before BF16 conversion.
+  For width 72, the score and probability-gradient contractions
+  append eight zero channels to complete their K16 reductions. They
+  reuse two scratch operands across head batches. The other products
+  keep the original activation width.
 
 See the [encoder qualification](DECIDER.md#bf16-vision-encoder-precision)
 for the tested checkpoints and limits.
@@ -1146,7 +1161,7 @@ host launch. The efficient schedule uses 16 query rows and 128 keys,
 K8 products, post-dot scaling by 1/16 and unnormalized BF16 weights for
 the value product. The denominator stays FP32 across tiles.
 
-The optional backward schedule saves packed BF16 Q, K, V and output
+The efficient backward schedule saves packed BF16 Q, K, V and output
 plus one FP32 log-sum-exp per query row. The training entry accepts a
 trailing nullable normalizer pointer. Serving passes no normalizer.
 The Zig training graph's `replay_scores` schedule uses batched cuBLAS
@@ -1166,7 +1181,9 @@ mask. It checks exact outputs and guard elements at lengths 1, 17, 128,
 129 and 574. It also compares Q, K and V cotangents with autograd,
 requiring an L2 error no greater than 0.0005 times the larger of the
 reference norm and one. Omitting the mask can select a different
-attention schedule.
+attention schedule. The encoder check explicitly selects unmasked
+Flash SDPA and applies the same gradient limit at both short widths,
+including partial tiles and both ends of the two-part schedule.
 
 `ANTFLY_CUDA_TRAINING_BF16_DECODER=1` selects the experimental BF16
 decoder schedule, including online attention and its backward replay.

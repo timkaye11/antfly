@@ -335,21 +335,26 @@ extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d256_m
     antfly_attention_block_bf16<AntflyAttentionSchedule::EfficientBF16, 256>(
         out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, lse, 1, 0, 0.0625f);
 }
-extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d64_m16n128(
+extern "C" __global__ __launch_bounds__(128) void antfly_sdpa_hsd_bf16_d64_m64n128(
     __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
-    const __nv_bfloat16* v, unsigned rows) {
-    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::FlashBF16, 64, false>;
-    static_assert(Tile::query_tile == 16 && Tile::key_tile == 128 && Tile::mma_dim == 64);
-    antfly_attention_block_bf16<AntflyAttentionSchedule::FlashBF16, 64>(
-        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 1.0f, 0.18033688f);
+    const __nv_bfloat16* v, unsigned rows, float* lse) {
+    static_assert(128 / 32 * 16 == 64);
+    antfly_attention_warp_bf16<64, 128, false>(
+        out, q, k, v, rows, lse, 0.125f, 0.18033688f);
 }
-extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d72_m16n64(
+extern "C" __global__ __launch_bounds__(128) void antfly_sdpa_hsd_bf16_d72_m64n64(
     __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
-    const __nv_bfloat16* v, unsigned rows) {
-    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::FlashBF16, 72, false>;
-    static_assert(Tile::query_tile == 16 && Tile::key_tile == 64 && Tile::mma_dim == 128);
-    antfly_attention_block_bf16<AntflyAttentionSchedule::FlashBF16, 72>(
-        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 1.0f, 0.17002325f);
+    const __nv_bfloat16* v, unsigned rows, float* lse) {
+    static_assert(128 / 32 * 16 == 64);
+    antfly_attention_warp_bf16<72, 64, false>(
+        out, q, k, v, rows, lse, 0.11785113f, 0.17002325f);
+}
+extern "C" __global__ __launch_bounds__(128) void antfly_sdpa_hsd_bf16_d72_m64n128_split2(
+    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
+    const __nv_bfloat16* v, unsigned rows, float* lse) {
+    static_assert(128 / 32 * 16 == 64);
+    antfly_attention_warp_bf16<72, 128, true>(
+        out, q, k, v, rows, lse, 0.11785113f, 0.17002325f);
 }
 // tile-codegen:end attention.hsd_bf16 family
 
@@ -366,6 +371,22 @@ extern "C" __global__ void antfly_sdpa_hsd_bf16_d256_score_vjp(
         const __nv_bfloat16 p = __float2bfloat16_rn(expf(scores[i] * scale - lse[row]));
         prob[i] = p;
         ds[i] = __float2bfloat16_rn((dp[i] - center) * __bfloat162float(p) * scale);
+    }
+}
+// Flash keeps P in F32 for dS and scales dQ/dK after contraction.
+extern "C" __global__ void antfly_sdpa_hsd_bf16_flash_score_vjp(
+    __nv_bfloat16* prob, __nv_bfloat16* ds, const float* scores, const float* dp,
+    const __nv_bfloat16* out, const __nv_bfloat16* dout, const float* lse,
+    unsigned rows, unsigned width, float log2_scale) {
+    const unsigned row = blockIdx.x, lane = threadIdx.x;
+    const size_t channel = (size_t)row * width + lane;
+    const float center = total(lane < width ? __bfloat162float(out[channel]) * __bfloat162float(dout[channel]) : 0.f);
+    const float log2_z = __fmul_rn(lse[row], 1.4426950408889634074f);
+    for (unsigned col = lane; col < rows; col += blockDim.x) {
+        const size_t i = (size_t)row * rows + col;
+        const float p = antfly_attention_exp2_bf16(__fsub_rn(__fmul_rn(scores[i], log2_scale), log2_z));
+        prob[i] = antfly_attention_probability_bf16(p);
+        ds[i] = __float2bfloat16_rn((dp[i] - center) * p);
     }
 }
 // tile-codegen:end attention.hsd_bf16_vjp family

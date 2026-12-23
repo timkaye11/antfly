@@ -561,7 +561,20 @@ pub const Frame = struct {
     }
     pub const Heads = struct { q: CT, k: CT, v: CT, prob: CT };
     const OnlineTape = struct { qkvo: CT, lse: CT };
-    const Tape = union(enum) { dense: Heads, online: OnlineTape };
+    pub const Tape = union(enum) {
+        dense: Heads,
+        online: OnlineTape,
+
+        pub fn release(tape: Tape, f: *Frame) void {
+            switch (tape) {
+                .dense => |h| for ([_]CT{ h.q, h.k, h.v, h.prob }) |item| f.release(item),
+                .online => |h| {
+                    f.release(h.qkvo);
+                    f.release(h.lse);
+                },
+            }
+        }
+    };
     pub const Context = struct { output: CT, tape: ?Tape };
 
     /// Full, unmasked attention. Rotary layout already expands grouped K/V to
@@ -570,7 +583,10 @@ pub const Frame = struct {
     pub fn selfAttention(f: *Frame, p: Attention, q: CT, k: CT, v: CT, save: bool) !Context {
         const online = f.d.online_bf16_attention and f.d.projection_math == .bf16 and
             p.height >= 0 and p.dim == OnlineAttention.dim;
-        if (online and (!save or f.d.online_bf16_backward)) {
+        const flash = f.d.bf16_vision and p.height < 0;
+        if (flash or (online and (!save or f.d.online_bf16_backward))) {
+            if (flash and (p.kv != p.heads or p.dim != p.rotary or f.narrow() == 0 or
+                (p.dim != OnlineAttention.flash64.width and p.dim != OnlineAttention.flash72.width))) return error.InvalidShape;
             try validateAttention(p);
             const hq = try f.layout(p, q, p.heads, p.rotary, false);
             defer f.release(hq);
@@ -591,7 +607,9 @@ pub const Frame = struct {
         const c = f.d.compute;
         const rows = try size(p.n);
         const heads = try size(p.heads);
-        const tiles = (rows + OnlineAttention.query_tile - 1) / OnlineAttention.query_tile;
+        const tile: u32 = if (p.dim == OnlineAttention.dim) OnlineAttention.query_tile else OnlineAttention.flash_rows;
+        if (rows == 0) return error.InvalidShape;
+        const tiles = (rows - 1) / tile + 1;
         if (heads > 65535 or tiles > 65535) return error.InvalidShape;
         const elements = std.math.mul(usize, p.n * p.heads, p.dim) catch return error.InvalidShape;
         const bytes = elements * @sizeOf(u16);
@@ -608,23 +626,20 @@ pub const Frame = struct {
         const dst = try buf.borrowRange(3 * bytes, bytes);
         const inputs = .{ dst.ptr, buf.ptr, buf.ptr + bytes, buf.ptr + 2 * bytes, rows };
         const abi = @import("launch_abi.zig");
-        switch (p.dim) {
-            OnlineAttention.dim => {
-                var values = inputs ++ .{ptr(lse)};
-                var args = abi.fields(&values);
-                const shared = try @import("encoder_multimodal.zig").attentionSharedMemoryBytes(.efficient_bf16, OnlineAttention.dim);
-                try c.ctx.launchKernel(f.d.program.function(.sdpa_hsd_bf16), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
-            },
-            inline OnlineAttention.flash64.width, OnlineAttention.flash72.width => |dim| {
-                if (save) return error.InvalidShape;
-                const spec = if (dim == OnlineAttention.flash64.width) OnlineAttention.flash64 else OnlineAttention.flash72;
-                const entry: Program.Entry = if (dim == OnlineAttention.flash64.width) .sdpa_hsd_bf16_d64 else .sdpa_hsd_bf16_d72;
-                var values = inputs;
-                var args = abi.fields(&values);
-                try c.ctx.launchKernel(f.d.program.function(entry), 1, tiles, heads, OnlineAttention.threads, 1, 1, spec.sharedBytes(), c.ctx.stream, &args, null);
-            },
+        const info = c.ctx.info;
+        const entry: Program.Entry = switch (p.dim) {
+            OnlineAttention.dim => .sdpa_hsd_bf16,
+            OnlineAttention.flash64.width => .sdpa_hsd_bf16_d64,
+            OnlineAttention.flash72.width => if (OnlineAttention.splitKeys(info.compute_major == 12 and info.compute_minor == 1, heads, rows, p.dim)) .sdpa_hsd_bf16_split72 else .sdpa_hsd_bf16_d72,
             else => return error.InvalidShape,
-        }
+        };
+        const shared = if (p.dim == OnlineAttention.dim)
+            try @import("encoder_multimodal.zig").attentionSharedMemoryBytes(.efficient_bf16, OnlineAttention.dim)
+        else
+            0;
+        var values = inputs ++ .{ptr(lse)};
+        var args = abi.fields(&values);
+        try c.ctx.launchKernel(f.d.program.function(entry), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
         c.ctx.noteKernelLaunch();
         const context = try f.alloc(p.n, p.heads * p.dim);
         defer f.release(context);
@@ -645,8 +660,14 @@ pub const Frame = struct {
     fn onlineGrad(f: *Frame, p: Attention, tape: OnlineTape, dy: CT) ![3]CT {
         const c = f.d.compute;
         const blas = try cuda.trainingBlas(c);
-        const shape = graph.Attention{ .rows = try size(p.n), .width = OnlineAttention.dim };
-        const elements = p.heads * p.n * OnlineAttention.dim;
+        const flash: ?OnlineAttention.Flash = switch (p.dim) {
+            OnlineAttention.dim => null,
+            OnlineAttention.flash64.width => OnlineAttention.flash64,
+            OnlineAttention.flash72.width => OnlineAttention.flash72,
+            else => return error.InvalidShape,
+        };
+        const shape = graph.Attention{ .rows = try size(p.n), .width = try size(p.dim) };
+        const elements = p.heads * p.n * p.dim;
         const bytes = elements * @sizeOf(u16);
         try check(tape.qkvo, 2 * elements);
         try check(tape.lse, p.heads * p.n);
@@ -668,10 +689,21 @@ pub const Frame = struct {
         defer f.release(dp);
         const weights = try f.alloc(batch, square);
         defer f.release(weights);
+        // QK and dO·V must traverse complete K16 fragments in forward
+        // order. cuBLAS can accumulate a short K tail first, changing
+        // rounded probabilities. Pad just these two contractions and
+        // reuse the same two operand slots for every replay batch.
+        const inner = std.mem.alignForward(usize, p.dim, 16);
+        const pad_words = (inner - p.dim) / 2;
+        const padded = if (pad_words != 0) try f.alloc(batch * p.n, inner) else null;
+        defer if (padded) |buf| f.release(buf);
+        const zeros = if (pad_words != 0) try f.alloc(batch * p.n, pad_words) else null;
+        defer if (zeros) |buf| f.release(buf);
+        if (zeros) |buf| try c.kernels.launchFillF32(&c.ctx, tensor(buf).buffer, batch * p.n * pad_words, 0);
         var first: usize = 0;
         while (first < p.heads) : (first += batch) {
             const heads = @min(batch, p.heads - first);
-            const offset = first * p.n * OnlineAttention.dim * @sizeOf(u16);
+            const offset = first * p.n * p.dim * @sizeOf(u16);
             const q = ptr(tape.qkvo) + offset;
             const dc = ptr(grads) + offset;
             const reg = graph.Attention.Registers(u64).init(.{
@@ -690,15 +722,34 @@ pub const Frame = struct {
             inline for (comptime graph.Attention.backward(.replay_scores)) |dst| {
                 if (dst == .ds) {
                     const lse = ptr(tape.lse) + first * p.n * @sizeOf(f32);
-                    try f.launch(.sdpa_hsd_bf16_score_vjp, heads * p.n, OnlineAttention.dim, .{
-                        reg.get(.p), reg.get(.ds), reg.get(.score), reg.get(.dp), q + 3 * bytes, dc, lse, shape.rows,
-                    });
+                    const inputs = .{ reg.get(.p), reg.get(.ds), reg.get(.score), reg.get(.dp), q + 3 * bytes, dc, lse, shape.rows };
+                    if (flash) |spec| {
+                        try f.launch(.sdpa_hsd_bf16_flash_vjp, heads * p.n, OnlineAttention.threads, inputs ++ .{ shape.width, spec.log2Scale() });
+                    } else {
+                        try f.launch(.sdpa_hsd_bf16_score_vjp, heads * p.n, OnlineAttention.dim, inputs);
+                    }
                 } else {
                     const op = shape.product(dst);
-                    try blas.batchedBf16(c.ctx.stream, @ptrFromInt(reg.get(dst)), @ptrFromInt(reg.get(op.left)), @ptrFromInt(reg.get(op.right)), heads, op.m, op.k, op.n, .{
+                    const replay = dst == .score or dst == .dp;
+                    var inputs = [2]u64{ reg.get(op.left), reg.get(op.right) };
+                    if (replay and padded != null) {
+                        const rows = heads * p.n;
+                        const stride = rows * inner * @sizeOf(u16);
+                        // The layout kernel copies 32-bit words verbatim.
+                        // Each word carries two already published BF16 lanes.
+                        inline for (.{ op.left, op.right }, 0..) |operand, i| {
+                            const src = tensor(if (operand == .dc) grads else tape.qkvo).buffer;
+                            const slice = try src.borrowRange(inputs[i] - src.ptr, rows * p.dim * @sizeOf(u16));
+                            const target = try tensor(padded.?).buffer.borrowRange(i * stride, stride);
+                            try c.kernels.launchConcatLastDimF32(&c.ctx, target, slice, tensor(zeros.?).buffer, rows, p.dim / 2, pad_words);
+                            inputs[i] = target.ptr;
+                        }
+                    }
+                    try blas.batchedBf16(c.ctx.stream, @ptrFromInt(reg.get(dst)), @ptrFromInt(inputs[0]), @ptrFromInt(inputs[1]), heads, op.m, if (replay) inner else op.k, op.n, .{
                         .transpose_lhs = op.transpose_left,
                         .transpose_rhs = op.transpose_right,
-                        .output_f32 = dst == .score or dst == .dp,
+                        .output_f32 = replay,
+                        .alpha = if ((dst == .dq or dst == .dk) and flash != null) flash.?.scale() else 1,
                     });
                 }
             }
@@ -773,16 +824,12 @@ pub const Frame = struct {
     /// a quadratic probability tape unless the block is being reversed.
     pub fn visionForward(f: *Frame, p: Attention, raw_q: CT, raw_k: CT, v: CT) !CT {
         if (!f.d.vision_sdpa or p.height >= 0 or p.heads != p.kv or p.rotary != p.dim or p.dim % 4 != 0) return error.InvalidShape;
+        if (f.d.bf16_vision) return (try f.selfAttention(p, raw_q, raw_k, v, false)).output;
         try check(p.pos, p.n * 2);
         const q = try f.layout(p, raw_q, p.heads, p.rotary, false);
         defer f.release(q);
         const k = try f.layout(p, raw_k, p.heads, p.rotary, false);
         defer f.release(k);
-        if (f.d.bf16_vision) {
-            const hv = try f.layout(p, v, p.heads, 0, false);
-            defer f.release(hv);
-            return (try f.onlineContext(p, q, k, hv, false)).output;
-        }
         return f.visionContext(p, q, k, v);
     }
     fn visionContext(f: *Frame, p: Attention, head_q: CT, head_k: CT, v: CT) !CT {
@@ -796,7 +843,6 @@ pub const Frame = struct {
         // The vision dispatcher accepts token-major operands. Keep the
         // head-major F32 softmax on the tape for the explicit adjoint.
         if (f.d.vision_sdpa and p.height < 0 and p.kv == p.heads) {
-            if (f.d.bf16_vision) return (try f.onlineContext(p, h.q, h.k, h.v, false)).output;
             const v = try f.layout(p, h.v, p.heads, 0, true);
             defer f.release(v);
             return f.visionContext(p, h.q, h.k, v);

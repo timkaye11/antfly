@@ -411,17 +411,27 @@ pub const Bf16HeadMajorAttention = struct {
     pub const Flash = struct {
         entry: [:0]const u8,
         width: u32,
-        mma_width: u32,
         keys: u32,
+        split: bool = false,
 
-        pub fn sharedBytes(self: Flash) u32 {
-            // BF16 Q/K staging, F32 scores, BF16 probabilities and six
-            // row scalars (maximum, four partial sums, rescale).
-            return (query_tile + 16) * self.mma_width * 2 + query_tile * (self.keys * 6 + 6 * 4);
+        pub fn scale(self: Flash) f32 {
+            return @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(self.width))));
+        }
+
+        pub fn log2Scale(self: Flash) f32 {
+            return @floatCast(@import("std").math.log2e / @sqrt(@as(f64, @floatFromInt(self.width))));
         }
     };
-    pub const flash64 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d64_m16n128", .width = 64, .mma_width = 64, .keys = 128 };
-    pub const flash72 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d72_m16n64", .width = 72, .mma_width = 128, .keys = 64 };
+    pub const flash_rows = 64; // Four independent 16-row warps.
+    pub const flash64 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d64_m64n128", .width = 64, .keys = 128 };
+    pub const flash72 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d72_m64n64", .width = 72, .keys = 64 };
+    pub const split72 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d72_m64n128_split2", .width = 72, .keys = 128, .split = true };
+    pub const flash_vjp = "antfly_sdpa_hsd_bf16_flash_score_vjp";
+    // On SM121, 16 heads with three 64-query tiles and two 128-key
+    // partitions use split-KV normalization in the reference Flash schedule.
+    pub fn splitKeys(sm121: bool, heads: usize, rows: usize, width: usize) bool {
+        return sm121 and width == split72.width and heads == 16 and rows > split72.keys and rows <= 3 * flash_rows;
+    }
     pub const entry = "antfly_sdpa_hsd_bf16_d256_m16n128";
     pub const score_vjp = "antfly_sdpa_hsd_bf16_d256_score_vjp";
     pub const dim = 256;
@@ -462,6 +472,8 @@ pub const bidirectional_delta_training_entries = .{
     .sdpa_hsd_bf16 = Bf16HeadMajorAttention.entry,
     .sdpa_hsd_bf16_d64 = Bf16HeadMajorAttention.flash64.entry,
     .sdpa_hsd_bf16_d72 = Bf16HeadMajorAttention.flash72.entry,
+    .sdpa_hsd_bf16_split72 = Bf16HeadMajorAttention.split72.entry,
+    .sdpa_hsd_bf16_flash_vjp = Bf16HeadMajorAttention.flash_vjp,
     .sdpa_hsd_bf16_score_vjp = Bf16HeadMajorAttention.score_vjp,
     .affine_vec4 = "antfly_affine_layer_norm_bf16_vec4_block128",
     .rms_vec4 = VectorRowNorm.rms,

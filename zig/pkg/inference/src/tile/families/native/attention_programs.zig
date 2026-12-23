@@ -131,23 +131,23 @@ pub const cuda_hsd_bf16 = struct {
     // combined log2(e)/sqrt(d) once, after computing it at compile time.
     fn flash(comptime spec: plan.Flash) []const u8 {
         return program.render(
-            \\extern "C" __global__ __launch_bounds__({{threads}}, 4) void {{entry}}(
+            \\extern "C" __global__ __launch_bounds__({{threads}}) void {{entry}}(
             \\    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
-            \\    const __nv_bfloat16* v, unsigned rows) {
-            \\    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::FlashBF16, {{dim}}, false>;
-            \\    static_assert(Tile::query_tile == {{m}} && Tile::key_tile == {{n}} && Tile::mma_dim == {{padded}});
-            \\    antfly_attention_block_bf16<AntflyAttentionSchedule::FlashBF16, {{dim}}>(
-            \\        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 1.0f, {{scale}});
+            \\    const __nv_bfloat16* v, unsigned rows, float* lse) {
+            \\    static_assert({{threads}} / 32 * 16 == {{m}});
+            \\    antfly_attention_warp_bf16<{{dim}}, {{n}}, {{split}}>(
+            \\        out, q, k, v, rows, lse, {{scale}}, {{log2_scale}});
             \\}
             \\
         , .{
             .entry = spec.entry,
             .threads = fmt("{d}", .{plan.threads}),
             .dim = fmt("{d}", .{spec.width}),
-            .padded = fmt("{d}", .{spec.mma_width}),
-            .m = fmt("{d}", .{plan.query_tile}),
+            .m = fmt("{d}", .{plan.flash_rows}),
             .n = fmt("{d}", .{spec.keys}),
-            .scale = fmt("{d}f", .{@as(f32, @floatCast(@import("std").math.log2e / @sqrt(@as(f64, @floatFromInt(spec.width)))))}),
+            .split = if (spec.split) "true" else "false",
+            .scale = fmt("{d}f", .{spec.scale()}),
+            .log2_scale = fmt("{d}f", .{spec.log2Scale()}),
         });
     }
     pub const source_0 = program.render(
@@ -168,7 +168,7 @@ pub const cuda_hsd_bf16 = struct {
         .m = fmt("{d}", .{plan.query_tile}),
         .n = fmt("{d}", .{plan.key_tile}),
         .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.dim))}),
-    }) ++ flash(plan.flash64) ++ flash(plan.flash72);
+    }) ++ flash(plan.flash64) ++ flash(plan.flash72) ++ flash(plan.split72);
 };
 
 /// One CTA per expanded head and query row. The correction uses the published
@@ -177,7 +177,8 @@ pub const cuda_hsd_bf16_vjp = struct {
     const plan = @import("../../cuda_standalone.zig").Bf16HeadMajorAttention;
     const fmt = @import("std").fmt.comptimePrint;
     const f = tile.fexpr;
-    const gradient = f.operand("dp").minus(f.operand("center")).times(f.operand("p")).times(f.operand("scale"));
+    const centered = f.operand("dp").minus(f.operand("center")).times(f.operand("p"));
+    const gradient = centered.times(f.operand("scale"));
     pub const source_0 = program.render(
         \\extern "C" __global__ void {{entry}}(
         \\    __nv_bfloat16* prob, __nv_bfloat16* ds, const float* scores, const float* dp,
@@ -200,5 +201,26 @@ pub const cuda_hsd_bf16_vjp = struct {
         .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.dim))}),
         .probability = tile.native_attention.Online.probability.renderNative(.{ .exp = "expf" }, .{ .score = "scores[i] * scale", .new_max = "lse[row]" }, null),
         .gradient = gradient.renderNative(.{}, .{ .dp = "dp[i]", .center = "center", .p = "__bfloat162float(p)", .scale = "scale" }, null),
+    }) ++ program.render(
+        \\// Flash keeps P in F32 for dS and scales dQ/dK after contraction.
+        \\extern "C" __global__ void {{entry}}(
+        \\    __nv_bfloat16* prob, __nv_bfloat16* ds, const float* scores, const float* dp,
+        \\    const __nv_bfloat16* out, const __nv_bfloat16* dout, const float* lse,
+        \\    unsigned rows, unsigned width, float log2_scale) {
+        \\    const unsigned row = blockIdx.x, lane = threadIdx.x;
+        \\    const size_t channel = (size_t)row * width + lane;
+        \\    const float center = total(lane < width ? __bfloat162float(out[channel]) * __bfloat162float(dout[channel]) : 0.f);
+        \\    const float log2_z = __fmul_rn(lse[row], 1.4426950408889634074f);
+        \\    for (unsigned col = lane; col < rows; col += blockDim.x) {
+        \\        const size_t i = (size_t)row * rows + col;
+        \\        const float p = antfly_attention_exp2_bf16(__fsub_rn(__fmul_rn(scores[i], log2_scale), log2_z));
+        \\        prob[i] = antfly_attention_probability_bf16(p);
+        \\        ds[i] = __float2bfloat16_rn({{gradient}});
+        \\    }
+        \\}
+        \\
+    , .{
+        .entry = plan.flash_vjp,
+        .gradient = centered.renderNative(.{}, .{ .dp = "dp[i]", .center = "center", .p = "p" }, null),
     });
 };

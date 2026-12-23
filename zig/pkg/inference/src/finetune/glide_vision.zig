@@ -342,7 +342,7 @@ const VisionLayer = struct {
             .project = try l.projection(prefix ++ "linear_fc2", rows, size, if (merge) l.c.hidden_size else h),
             .op = if (!merge and l.c.vision_use_gelu_tanh) .gelu_tanh else .gelu,
         };
-        var saved: ?Frame.Heads = null;
+        var saved: ?Frame.Tape = null;
         const forward_only_sdpa = f.d.vision_sdpa and dy == null;
         const program = &f.d.vision_plans[@intFromBool(merge)][@intFromBool(dy != null)];
         for (program.steps()) |step| {
@@ -376,18 +376,17 @@ const VisionLayer = struct {
                     const q = try sliced(f, a, 0, h);
                     const key = try sliced(f, a, h, 2 * h);
                     const v = try sliced(f, a, 2 * h, 3 * h);
-                    if (forward_only_sdpa) {
-                        defer f.release(q);
-                        defer f.release(key);
-                        defer f.release(v);
-                        break :blk try f.visionForward(p, q, key, v);
-                    }
-                    saved = try f.attention(p, q, key, v);
-                    break :blk try f.attend(p, saved.?);
+                    defer f.release(q);
+                    defer f.release(key);
+                    defer f.release(v);
+                    if (forward_only_sdpa) break :blk try f.visionForward(p, q, key, v);
+                    const attention = try f.selfAttention(p, q, key, v, true);
+                    saved = attention.tape;
+                    break :blk attention.output;
                 },
                 .packed_attention_vjp => blk: {
                     if (merge) return error.InvalidTrainingGraph;
-                    const dq, const dk, const dv = try f.attentionGrad(p, saved orelse return error.InvalidTrainingGraph, reg.get(step.args[2]));
+                    const dq, const dk, const dv = try f.selfAttentionGrad(p, saved orelse return error.InvalidTrainingGraph, reg.get(step.args[2]));
                     break :blk try concat(f, try concat(f, dq, dk, l.n, h, h), dv, l.n, h * 2, h);
                 },
                 else => return error.InvalidTrainingGraph,
@@ -398,7 +397,7 @@ const VisionLayer = struct {
                 f.release(reg.get(arg));
                 if (arg == .context and !forward_only_sdpa) {
                     const tape = saved orelse return error.InvalidTrainingGraph;
-                    for ([_]CT{ tape.q, tape.k, tape.v, tape.prob }) |item| f.release(item);
+                    tape.release(f);
                     saved = null;
                 }
             }
@@ -1049,7 +1048,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .final_train = final_train,
         .final_eval = final_eval,
         .vision_eval = cfg.vision_eval,
-        .attention_kernel = if (d.bf16_vision) "cuda_hsd_flash_bf16_f32_vjp" else if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
+        .attention_kernel = if (d.bf16_vision) "cuda_hsd_flash_bf16_replay" else if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
         .projection_math = d.projection_math,
         .vision_byte_welford = d.compute.glide.vision_byte_welford,
         .decoder_autograd_order = d.decoder_autograd_order,
@@ -1648,10 +1647,69 @@ test "GLiDE CUDA BF16 vision forward agrees with attention replay for the adjoin
         for (&inputs, 0..) |*value, i| value.* = try f.reshape(try f.publish(try testData(&f, p.n * width, 17 + i)), p.n, width);
         const direct = try cb.toFloat32(try f.visionForward(axial, inputs[0], inputs[1], inputs[2]), a);
         defer a.free(direct);
-        const saved = try f.attention(axial, inputs[0], inputs[1], inputs[2]);
-        const restored = try cb.toFloat32(try f.attend(axial, saved), a);
+        const saved = try f.selfAttention(axial, inputs[0], inputs[1], inputs[2], true);
+        const tape = saved.tape.?;
+        try std.testing.expect(tape == .online);
+        defer tape.release(&f);
+        const restored = try cb.toFloat32(saved.output, a);
         defer a.free(restored);
         try std.testing.expectEqualSlices(f32, direct, restored);
+        const grads = try f.selfAttentionGrad(axial, tape, inputs[0]);
+        for (grads) |grad| {
+            const values = try cb.toFloat32(grad, a);
+            defer a.free(values);
+            try std.testing.expectEqual(p.n * width, values.len);
+            for (values) |val| try std.testing.expect(std.math.isFinite(val));
+        }
+    }
+}
+
+test "GLiDE CUDA BF16 attention replay preserves a short K16 tail after cancellation" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .bf16;
+    d.bf16_vision = true;
+    d.vision_sdpa = true;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+
+    const n = 320;
+    const heads = 16;
+    const dim = 72;
+    const width = heads * dim;
+    const axes: [2 * n]u32 = @splat(0);
+    const p = Frame.Attention{ .n = n, .heads = heads, .kv = heads, .dim = dim, .rotary = dim, .theta = 10000, .height = -1, .width = 0, .pos = try positions(&f, &axes) };
+    const data = try a.alloc(f32, n * width);
+    defer a.free(data);
+    @memset(data, 0);
+    const v = try upload(&f, data, n, width);
+    for (0..heads) |h| {
+        data[h * dim] = 1;
+        data[h * dim + 56] = 1;
+        data[h * dim + 71] = 1;
+    }
+    const q = try upload(&f, data, n, width);
+    for (0..heads) |h| {
+        data[h * dim] = 0x1p26;
+        data[h * dim + 56] = -0x1p26;
+        data[h * dim + 71] = 0.125;
+    }
+    const k = try upload(&f, data, n, width);
+    const attention = try f.selfAttention(p, q, k, v, true);
+    // PyTorch Flash SDPA with a unit seed in the first row exposes P
+    // through dV. Accumulating the tail first loses the entire 0.125.
+    @memset(data, 0);
+    for (0..heads) |h| data[h * dim] = 1;
+    const grads = try f.selfAttentionGrad(p, attention.tape.?, try upload(&f, data, n, width));
+    const dv = try cb.toFloat32(grads[2], a);
+    defer a.free(dv);
+    for (0..n) |row| {
+        const prob: f32 = if (row == 0) 0.003173828125 else 0.0031280517578125;
+        for (0..heads) |h| try std.testing.expectEqual(prob, dv[row * width + h * dim]);
     }
 }
 

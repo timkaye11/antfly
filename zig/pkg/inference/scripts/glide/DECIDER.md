@@ -1051,8 +1051,8 @@ Set both `ANTFLY_CUDA_TRAINING_BF16_VISION=1` and
 `ANTFLY_CUDA_TRAINING_BF16_DECODER=1` on a native
 `vision_precision=bf16` job. This selects the [shared CUDA
 programs](CUDA.md#native-vision-gradient-checks-on-gb10) for both
-towers. The encoder switch requires cuDNN and keeps the vision
-attention backward pass in FP32. Neither switch changes serving.
+towers. The encoder switch requires cuDNN. Training replays attention
+with BF16 operands and FP32 accumulation. Neither switch changes serving.
 
 The [GB10 measurements](cuda-gb10-decider-vision-encoder-bf16.json)
 compare the initial vision states on RVL-CDIP development pages
@@ -1081,10 +1081,9 @@ in that projection on Flash and 194,435 in the first MLP output on 27B.
 The native path joins the merger inputs in request order and applies
 the smaller workspace limit only to biased training projections.
 
-The shared attention tiles prioritize numerical agreement. At 320
-patches and 16 heads the isolated kernels took 101 µs at width 64 and
-144 µs at width 72. PyTorch Flash SDPA took 10 µs and 14 µs on the
-same packed inputs. These timings exclude layout conversions.
+The measurements below used the first exact encoder forward with the
+dense FP32 attention backward pass. See [Flash attention replay](#bf16-vision-attention-replay)
+for the subsequent forward timings and QKV gradient checks.
 
 **All 14 native updates passed the 5% gradient check** for rank-2 LoRA
 on the final vision block's MLP output. Each comparison uses the
@@ -1121,6 +1120,99 @@ Keep this combination opt-in. Flash LoRA A at step three was close to
 the limit. The gate measures gradients, and some step losses still
 differed by up to 2.36e-5. Other target modules, training all layers,
 other image shapes and other GPUs need separate qualification.
+
+#### BF16 vision attention replay
+
+The [GB10 replay measurements](cuda-gb10-decider-vision-replay.json)
+cover the same two BF16 switches. The native report selects
+`cuda_hsd_flash_bf16_replay`. The final block's MLP gradient does
+not depend on that block's attention backward pass. To exercise it,
+we trained the packed `attn.qkv` projection, both alone in the last
+block and in every encoder block.
+
+For each encoder layer we took the publisher's Q, K and V from the
+two development pages and the first OCR example. The generated kernels
+matched **all 153 attention outputs and log normalizers exactly**.
+With independent BF16 output gradients, the largest Q/K/V gradient
+error was below 0.0201% on Flash and 0.0143% on 27B. The isolated check
+divides the error norm by the larger of one and the reference norm
+and requires at most 0.05%. All 22 synthetic cases passed too.
+
+Two details affected those results.
+
+* At width 72, replaying a 72-channel dot directly could accumulate
+  the tail first. At block 15 on the second page this changed a
+  probability by 0.00390625 and the value gradient error reached
+  0.0534%. The score and probability-gradient products now pad the
+  reduction to 80 channels. The saved inputs and gradients stay at 72.
+* At 129–192 rows, 16 heads and width 72, the GB10 reference combined
+  two independently normalized partitions. Testing 128, 129, 160,
+  192 and 193 rows guards both transitions.
+
+Median microseconds per forward call on packed BF16 inputs with
+16 heads, excluding layout conversions, were as follows.
+
+| Head width | Rows | Previous | Warp schedule | PyTorch Flash |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 320 | 100.69 | 21.41 | 9.75 |
+| 72 | 320 | 142.98 | 26.74 | 13.64 |
+| 64 | 1024 | 793.64 | 170.36 | 55.82 |
+| 72 | 1024 | 1354.08 | 165.53 | 85.36 |
+
+The isolated gains did not translate into a measurable speedup on
+the short two-page Flash training job. Three runs per build in ABBAAB
+order took a median 2.655 seconds before and 2.649 seconds after for
+four updates. Each run reproduced the files of its own build.
+
+The independent trajectory check uses the same **5% per-tensor limit**
+on the dense gradient and both LoRA factors at every step. It includes
+text-only steps, which must have exactly zero vision gradients.
+Both gradient columns enable the BF16 encoder and decoder. Autograd
+order also enables `ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER=1`. Each
+run uses its own pre-update weights. After the first update the
+adapters can differ, even when the forward loss initially agrees.
+
+The table shows the largest relative L2 error across all targets and
+updates. Bold values exceed the limit. Peak memory covers the native
+training window with default order.
+
+| Training job | Updates | Default order | Autograd order | Peak GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Flash last QKV | 4 | 1.19% | 1.53% | 9.12 |
+| Flash all 24 QKV | 2 | 2.31% | **9.20%** | 10.51 |
+| Flash mixed resolutions | 4 | 1.99% | 1.74% | 9.68 |
+| Flash OCR | 12 | 4.53% | 2.39% | 11.09 |
+| Flash split request | 2 | 1.61% | 1.45% | 9.12 |
+| 27B all 27 QKV | 2 | **5.31%** | 2.91% | 51.62 |
+| 27B OCR | 6 | 3.73% | **12.90%** | 53.27 |
+
+The previous dense backward path measured 1.62% on Flash last QKV
+and 3.07% on Flash all QKV. With replay, default order passed every
+Flash job and 27B OCR. Only the 27B all-layer QKV job needed autograd
+order here. Both all-layer failures were in LoRA A on update two
+(blocks 1, 2, 6 and 8 for Flash and 4 and 5 for 27B). The 27B OCR
+failure was in the final block's LoRA B on update four. Recheck new
+workloads before changing decoder order.
+
+For the two-page runs, use `"vision_modules": ["attn.qkv"]`,
+`"batch_size": 1`, and one epoch with `"vision_layers": "all"` or
+two epochs with `"vision_layers": "last"`. The two questions yield
+two updates per epoch. The mixed-resolution case combines the sparse
+OCR page and screenshot at 384 and 960 patches and trains the final
+block's QKV, output and second MLP projections. The longer OCR run
+uses the original training file for four epochs.
+
+**Deployment checks are separate.** The four-epoch Flash OCR adapter
+passed native merge and reload with maximum probability drift below
+0.000012. For the Flash all-layer QKV adapter, all 24 merged matrices
+agreed exactly with the independent BF16 calculation. The two held-out
+decisions stayed correct, but the native serving path exceeded the
+0.01 probability limit. Maximum drift was 0.11318 with default serving,
+0.07089 with `ANTFLY_DECIDER_CUDA_VISION_BF16=1`, and 0.15769 with
+`ANTFLY_GLIDE_CUDA_FP32=1`. The publisher reloaded the same checkpoint
+with drift of 0.00508 or less. Training with autograd order also left
+native drift above the limit, even with BF16 vision (0.01047). Treat
+native deployment of both all-layer QKV adapters as unqualified.
 
 #### Publisher BF16 vision training
 
@@ -1738,12 +1830,15 @@ Keep the downloaded data, input examples and individual predictions local.
 1. Test on adjudicated routing examples with representative class
    frequencies and a separate calibration set. Verify near-threshold
    decisions on the actual deployed inference path after every merge.
-2. Compare the vision patch embedding, each vision block and the merger
-   on the same two-page and OCR inputs, starting with the first Flash
-   image embedding mismatch. Compare cuDNN and the CUDA fallback with
-   the same publisher activations and check every update.
-3. Reduce the native BF16 vision gradient errors on image-bearing
-   steps before enabling that precision by default.
+2. Compare the merged Flash all-layer adapter in native serving and
+   publisher inference starting with the held-out two-page request.
+   Locate the first differing activation and retest the reload limit.
+3. Extend [attention replay](#bf16-vision-attention-replay) checks to
+   other devices, especially where Flash uses a different split
+   schedule. Measure end-to-end training and the peak scratch
+   allocation on longer image sequences.
+4. Keep BF16 opt-in while checking larger ranks, more target modules
+   and longer training runs against independent publisher gradients.
 
 ### Earlier single-request training results
 

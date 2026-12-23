@@ -14,9 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CUDA training checks against autograd and BF16 efficient attention."""
+"""Check CUDA training against autograd with efficient and Flash BF16 SDPA."""
 
 import ctypes as C
+import math
 import re
 from pathlib import Path
 
@@ -452,14 +453,26 @@ def qualify_vector_norm(launch):
 def online_vjp(launch, q, k, v, output, lse, seed):
     """Replay the graph contractions around the generated score VJP."""
     _, heads, n, dim = q.shape
-    scores = torch.bmm(q[0], k[0].mT, out_dtype=torch.float32)
-    dp = torch.bmm(seed[0], v[0].mT, out_dtype=torch.float32)
+
+    def dot(left, right):
+        padding = -dim % 16
+        if padding:
+            left = F.pad(left, (0, padding))
+            right = F.pad(right, (0, padding))
+        return torch.bmm(left, right.mT, out_dtype=torch.float32)
+
+    scores = dot(q[0], k[0])
+    dp = dot(seed[0], v[0])
     storage = torch.full((2, scores.numel() + 32), 71, device=q.device, dtype=q.dtype)
     prob, ds = storage[:, 16:-16].view(2, heads, n, n)
+    flash = dim in (64, 72)
+    extra = (dim, math.log2(math.e) / math.sqrt(dim)) if flash else ()
     launch(
-        "antfly_sdpa_hsd_bf16_d256_score_vjp",
+        "antfly_sdpa_hsd_bf16_flash_score_vjp"
+        if flash
+        else "antfly_sdpa_hsd_bf16_d256_score_vjp",
         heads * n,
-        dim,
+        128 if flash else dim,
         prob,
         ds,
         scores,
@@ -468,9 +481,18 @@ def online_vjp(launch, q, k, v, output, lse, seed):
         seed,
         lse,
         n,
+        *extra,
     )
     if not (storage[:, :16].eq(71).all() and storage[:, -16:].eq(71).all()):
         raise AssertionError("Attention score VJP guard changed")
+    if flash:
+        # Match the F32 GEMM alpha before the BF16 output conversion.
+        def scaled(x, y):
+            z = torch.bmm(x, y, out_dtype=torch.float32)
+            return (z * (1 / math.sqrt(dim))).bfloat16()[None]
+
+        dv = prob * seed if n == 1 else prob.mT @ seed
+        return scaled(ds, k[0]), scaled(ds.mT, q[0]), dv
     if n == 1:  # Avoid a Triton JIT dependency for a scalar product.
         return ds * k, ds * q, prob * seed
     return ds @ k, ds.mT @ q, prob.mT @ seed
@@ -479,7 +501,7 @@ def online_vjp(launch, q, k, v, output, lse, seed):
 def qualify_bf16_encoder(launch):
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
-    for dim, keys, padded in ((64, 128, 64), (72, 64, 128)):
+    for dim, keys in ((64, 128), (72, 64)):
         width = dim * 16
         x = torch.randn(1024, width, device="cuda").bfloat16()
         w, b = torch.randn(2, width, device="cuda").bfloat16()
@@ -511,24 +533,50 @@ def qualify_bf16_encoder(launch):
             )
             torch.testing.assert_close(actual, want.float(), atol=0, rtol=0)
 
-        # Include short, exact and partial tiles and exercise more than two
-        # rescalings. The packed width stays 72 despite the padded MMA.
+        # Cover partial MMA fragments, split-KV boundaries and multiple
+        # online rescales. Check the compact saved tape through autograd.
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            for n in (1, 17, keys, keys + 1, 320, 384):
+            for n in (1, 17, 64, 65, 128, 129, 160, 192, 193, 320, 384):
                 q, k, v = torch.randn(
                     3, 1, heads, n, dim, dtype=torch.bfloat16, device="cuda"
                 )
+                for operand in (q, k, v):
+                    operand.requires_grad_()
                 expected = F.scaled_dot_product_attention(q, k, v)
+                split = (
+                    dim == 72
+                    and 128 < n <= 192
+                    and torch.cuda.get_device_capability() == (12, 1)
+                )
+                suffix = "128_split2" if split else str(keys)
+                normalizers = torch.full((heads * n + 32,), 71.0, device=q.device)
+                lse = normalizers[16:-16]
                 storage = torch.full((q.numel() + 32,), 71.0, device=q.device, dtype=q.dtype)
                 actual = storage[16:-16].view_as(q)
                 launch(
-                    f"antfly_sdpa_hsd_bf16_d{dim}_m16n{keys}", 1, 128,
-                    actual, q, k, v, n, grid_y=(n + 15) // 16, grid_z=heads,
-                    shared=64 * padded + 16 * (keys * 6 + 24),
+                    f"antfly_sdpa_hsd_bf16_d{dim}_m64n{suffix}", 1, 128,
+                    actual, q, k, v, n, lse, grid_y=(n + 63) // 64, grid_z=heads,
                 )
                 torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                 if not (storage[:16].eq(71).all() and storage[-16:].eq(71).all()):
                     raise AssertionError("Flash attention output guard changed")
+                if not (
+                    normalizers[:16].eq(71).all() and normalizers[-16:].eq(71).all()
+                ):
+                    raise AssertionError("Flash attention LSE guard changed")
+                seed = torch.randn_like(expected).contiguous()
+                reference = torch.autograd.grad(expected, (q, k, v), seed)
+                with torch.no_grad():
+                    grads = online_vjp(launch, q, k, v, actual, lse, seed)
+                errors = []
+                for grad, ref in zip(grads, reference, strict=True):
+                    error = (
+                        grad.float() - ref.float()
+                    ).norm() / ref.float().norm().clamp_min(1)
+                    if not error <= 0.0005:
+                        raise AssertionError(f"Flash VJP error {error} at D{dim} N{n}")
+                    errors.append(float(error))
+                print("BF16 Flash VJP", dim, n, errors)
         print(f"BF16 encoder D{dim} normalization, rotary and attention passed")
 
 
