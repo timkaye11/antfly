@@ -42,7 +42,26 @@ pub const mrope_phase =
 /// phase calculation, including the reciprocal after the positive power.
 pub const grouped_training = struct {
     const plan = @import("../../cuda_standalone.zig").GroupedRotary;
+    const attention = @import("../../cuda_standalone.zig").Bf16HeadMajorAttention;
+    const fmt = @import("std").fmt.comptimePrint;
+
+    // Axial frequencies depend only on the static head shape. Preserve
+    // separate F32 roundings of the exponent, positive power and reciprocal
+    // while keeping double-precision power out of the per-element kernel.
+    fn axialTable(comptime width: u32) []const u8 {
+        @setEvalBranchQuota(100000);
+        comptime var values: []const u8 = "";
+        inline for (0..width / 4) |i| {
+            const exponent: f32 = @as(f32, @floatFromInt(i)) / (width / 4);
+            const power: f32 = @floatCast(@exp2(@log2(@as(f64, plan.axial_theta)) * @as(f64, exponent)));
+            values = values ++ fmt("{e}f, ", .{1.0 / power});
+        }
+        return values;
+    }
+
     pub const source_0 = @import("../../native_program.zig").render(
+        \\static __constant__ float antfly_axial_a[] = { {{a}}};
+        \\static __constant__ float antfly_axial_b[] = { {{b}}};
         \\static __device__ float antfly_grouped_phase(
         \\    const unsigned* positions, unsigned token_count, unsigned chunk, unsigned d,
         \\    unsigned head_dim, float theta, unsigned section_height, unsigned section_width) {
@@ -55,7 +74,7 @@ pub const grouped_training = struct {
         \\extern "C" __global__ void {{entry}}(
         \\    const float* x, float* y, const unsigned* positions,
         \\    unsigned n, unsigned heads, unsigned repeat, unsigned dim, unsigned rotary,
-        \\    float theta, unsigned height, unsigned width, unsigned inverse) {
+        \\    float theta, int height, unsigned width, unsigned inverse) {
         \\    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
         \\    if (i >= n * heads * dim) return;
         \\    const unsigned d = i % dim, h = (i / dim) % heads, t = i / (dim * heads);
@@ -69,15 +88,31 @@ pub const grouped_training = struct {
         \\        if (d < rotary) v += x[k + shift];
         \\    }
         \\    if (d < rotary) {
-        \\        const float a = antfly_grouped_phase(positions, n, t, d, rotary, theta, height, width);
         \\        const float partner = (shift > 0) != (inverse != 0) ? -v : v;
-        \\        u = bf16(bf16(u) * bf16(cosf(a))) + bf16(bf16(partner) * bf16(sinf(a)));
+        \\        if (height < 0) {
+        \\            // Axial rotation keeps both products in F32. Reproduce the
+        \\            // host frequency table's F32 power and separate reciprocal.
+        \\            const unsigned axis_width = rotary / 4, pair = d % half_dim;
+        \\            const unsigned freq = pair % axis_width;
+        \\            const float frequency = rotary == {{width_a}} ? antfly_axial_a[freq] : antfly_axial_b[freq];
+        \\            const float a = positions[(pair / axis_width) * n + t] * frequency;
+        \\            u = u * cosf(a) + partner * sinf(a);
+        \\        } else {
+        \\            const float a = antfly_grouped_phase(positions, n, t, d, rotary, theta, height, width);
+        \\            u = bf16(bf16(u) * bf16(cosf(a))) + bf16(bf16(partner) * bf16(sinf(a)));
+        \\        }
         \\    }
         \\    if (inverse) y[i] = bf16(u);
         \\    else for (unsigned j = 0; j < repeat; ++j) y[first + j * n * dim] = bf16(u);
         \\}
         \\
-    , .{ .phase = mrope_phase, .entry = plan.entry });
+    , .{
+        .phase = mrope_phase,
+        .entry = plan.entry,
+        .width_a = fmt("{d}", .{attention.flash64.width}),
+        .a = axialTable(attention.flash64.width),
+        .b = axialTable(attention.flash72.width),
+    });
 };
 
 pub const source_1 =

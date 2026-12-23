@@ -42,6 +42,7 @@ pub const Device = struct {
     online_bf16_attention: bool = false,
     online_bf16_backward: bool = false,
     bf16_decoder: bool = false,
+    bf16_vision: bool = false,
     projection_workspace: ?CT = null,
     vision_sdpa: bool = false,
     program: Program = .{},
@@ -259,6 +260,47 @@ pub const Frame = struct {
         return wide;
     }
 
+    /// NCTHW patches, one output per filter. Keep the BF16 convolution
+    /// boundary separate from the channel bias and position additions.
+    pub fn patchConv3d(f: *Frame, x: CT, w: CT, rows: usize, channels: usize, depth: usize, side: usize, width: usize) !CT {
+        const conv = @import("cudnn_conv.zig");
+        const key = conv.Key{ .storage = .bf16, .bias = .none, .batch = rows, .inputs = channels, .outputs = width, .patch_depth = depth, .height = side, .width = side, .kernel = side, .stride = side, .padding = 0 };
+        if (depth == 0 or !key.eligible() or f.narrow() == 0) return error.InvalidShape;
+        const k = channels * depth * side * side;
+        try check(x, rows * k);
+        if (count(w) != width * k) return error.InvalidShape;
+        const c = f.d.compute;
+        if (try c.ctx.streamCaptureActive()) return error.CudaGraphCaptureUnsafeTempAlloc;
+        if (c.vendor_convolution == null) c.vendor_convolution = try conv.Module.init(c.ctx.stream);
+        const module = &c.vendor_convolution.?;
+        if (module.needsRetirement(key)) {
+            try c.ctx.synchronize();
+            module.retireOldestAfterCompletion();
+        }
+        const plan = (try module.plan(key)) orelse return error.CudnnUnavailable;
+        const packed_w = if (tensor(w).dtype == .bf16) null else try f.alloc(width, (k + 1) / 2);
+        defer if (packed_w) |buf| f.release(buf);
+        if (packed_w) |buf| {
+            try check(w, width * k);
+            try c.kernels.launchF32ToBf16(&c.ctx, tensor(buf).buffer, tensor(w).buffer, count(w));
+        }
+        const weight = tensor(packed_w orelse w).buffer;
+        const out = try f.alloc(rows, width);
+        const tmp = try f.alloc(rows, (width + 1) / 2);
+        defer f.release(tmp);
+        const workspace = if (plan.workspace_bytes == 0) null else try f.alloc(1, (plan.workspace_bytes + 3) / 4);
+        defer if (workspace) |buf| f.release(buf);
+        const input = (try cuda.stageBf16ActivationForCublasLt(c, tensor(x), rows, k)) orelse return error.CudaKernelUnavailable;
+        try module.run(plan, .{
+            .input = .{ .ptr = input.ptr, .bytes = input.len },
+            .weight = .{ .ptr = weight.ptr, .bytes = weight.len },
+            .output = .{ .ptr = ptr(tmp), .bytes = tensor(tmp).buffer.len },
+            .workspace = .{ .ptr = ptr(workspace), .bytes = plan.workspace_bytes },
+        });
+        try c.scalar_clamp_kernel.widen16Bit(&c.ctx, ptr(tmp), ptr(out), rows * width, true);
+        return out;
+    }
+
     pub fn project(f: *Frame, x: CT, w: CT, bias: ?CT, m: usize, k: usize, n: usize) !CT {
         try check(x, m * k);
         if (count(w) != k * n) return error.InvalidShape;
@@ -278,6 +320,19 @@ pub const Frame = struct {
         }
         if (bias) |b| {
             try check(b, n);
+            if (f.d.bf16_vision and f.narrow() != 0) {
+                // The BF16 bias epilogue selects a different accumulation
+                // order from F32-output GEMM followed by a separate cast.
+                return f.own(try cuda.sourceLinearWithBiasWorkspace(f.d.compute, .{
+                    .input = x,
+                    .weight = w,
+                    .bias = b,
+                    .rows = m,
+                    .width = k,
+                    .columns = n,
+                    .cache_workspace = true,
+                }, .source_1mib));
+            }
             return f.publish(try f.own(try f.d.cb.linear(x, w, b, m, k, n)));
         }
         if (f.d.bf16_decoder and f.narrow() != 0 and tensor(w).dtype == .bf16) {
@@ -363,6 +418,10 @@ pub const Frame = struct {
         // The BF16 vision tower uses affine LayerNorm with float statistics.
         // Match the publisher's vectorized Welford reduction before rounding.
         if (f.d.compute.glide.vision_byte_welford and f.narrow() != 0 and b != null and offset == 0 and !gated and width % 4 == 0) {
+            if (f.d.bf16_vision and dy == null) {
+                try f.launch(.affine_vec4, n / width, 128, .{ ptr(out), ptr(x), ptr(w), ptr(b), try size(width), eps });
+                return out;
+            }
             const c = f.d.compute;
             const stats = if (dy != null) try f.alloc(2, n / width) else null;
             defer if (stats) |s| f.release(s);
@@ -489,7 +548,10 @@ pub const Frame = struct {
         const big = p.n * p.heads * p.dim;
         try check(x, if (inverse) big else len);
         const out = try f.alloc(p.n, if (inverse) h * p.dim else p.heads * p.dim);
-        if (f.d.bf16_decoder and f.narrow() != 0 and p.height >= 0 and rot != 0) {
+        const precise = if (p.height < 0) f.d.bf16_vision else f.d.bf16_decoder;
+        if (precise and f.narrow() != 0 and rot != 0) {
+            if (p.height < 0 and (rot != p.dim or p.theta != catalog.GroupedRotary.axial_theta or
+                (rot != OnlineAttention.flash64.width and rot != OnlineAttention.flash72.width))) return error.InvalidShape;
             const threads = catalog.GroupedRotary.threads;
             try f.launch(.rotary_grouped_bf16, (len + threads - 1) / threads, threads, .{ ptr(x), ptr(out), ptr(p.pos), try size(p.n), try size(h), try size(p.heads / h), try size(p.dim), try size(rot), p.theta, p.height, p.width, @as(u32, @intFromBool(inverse)) });
             return out;
@@ -531,7 +593,7 @@ pub const Frame = struct {
         const heads = try size(p.heads);
         const tiles = (rows + OnlineAttention.query_tile - 1) / OnlineAttention.query_tile;
         if (heads > 65535 or tiles > 65535) return error.InvalidShape;
-        const elements = std.math.mul(usize, p.n * p.heads, OnlineAttention.dim) catch return error.InvalidShape;
+        const elements = std.math.mul(usize, p.n * p.heads, p.dim) catch return error.InvalidShape;
         const bytes = elements * @sizeOf(u16);
         // Pack Q/K/V and output in one frame-owned allocation. The F32
         // carriers already contain BF16 values, including the rotary pairs.
@@ -544,10 +606,25 @@ pub const Frame = struct {
             try c.kernels.launchF32ToBf16(&c.ctx, try buf.borrowRange(i * bytes, bytes), tensor(src).buffer, elements);
         }
         const dst = try buf.borrowRange(3 * bytes, bytes);
-        var values = .{ dst.ptr, buf.ptr, buf.ptr + bytes, buf.ptr + 2 * bytes, rows, ptr(lse) };
-        var args = @import("launch_abi.zig").fields(&values);
-        const shared = try @import("encoder_multimodal.zig").attentionSharedMemoryBytes(.efficient_bf16, OnlineAttention.dim);
-        try c.ctx.launchKernel(f.d.program.function(.sdpa_hsd_bf16), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
+        const inputs = .{ dst.ptr, buf.ptr, buf.ptr + bytes, buf.ptr + 2 * bytes, rows };
+        const abi = @import("launch_abi.zig");
+        switch (p.dim) {
+            OnlineAttention.dim => {
+                var values = inputs ++ .{ptr(lse)};
+                var args = abi.fields(&values);
+                const shared = try @import("encoder_multimodal.zig").attentionSharedMemoryBytes(.efficient_bf16, OnlineAttention.dim);
+                try c.ctx.launchKernel(f.d.program.function(.sdpa_hsd_bf16), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
+            },
+            inline OnlineAttention.flash64.width, OnlineAttention.flash72.width => |dim| {
+                if (save) return error.InvalidShape;
+                const spec = if (dim == OnlineAttention.flash64.width) OnlineAttention.flash64 else OnlineAttention.flash72;
+                const entry: Program.Entry = if (dim == OnlineAttention.flash64.width) .sdpa_hsd_bf16_d64 else .sdpa_hsd_bf16_d72;
+                var values = inputs;
+                var args = abi.fields(&values);
+                try c.ctx.launchKernel(f.d.program.function(entry), 1, tiles, heads, OnlineAttention.threads, 1, 1, spec.sharedBytes(), c.ctx.stream, &args, null);
+            },
+            else => return error.InvalidShape,
+        }
         c.ctx.noteKernelLaunch();
         const context = try f.alloc(p.n, p.heads * p.dim);
         defer f.release(context);
@@ -701,6 +778,11 @@ pub const Frame = struct {
         defer f.release(q);
         const k = try f.layout(p, raw_k, p.heads, p.rotary, false);
         defer f.release(k);
+        if (f.d.bf16_vision) {
+            const hv = try f.layout(p, v, p.heads, 0, false);
+            defer f.release(hv);
+            return (try f.onlineContext(p, q, k, hv, false)).output;
+        }
         return f.visionContext(p, q, k, v);
     }
     fn visionContext(f: *Frame, p: Attention, head_q: CT, head_k: CT, v: CT) !CT {
@@ -714,6 +796,7 @@ pub const Frame = struct {
         // The vision dispatcher accepts token-major operands. Keep the
         // head-major F32 softmax on the tape for the explicit adjoint.
         if (f.d.vision_sdpa and p.height < 0 and p.kv == p.heads) {
+            if (f.d.bf16_vision) return (try f.onlineContext(p, h.q, h.k, h.v, false)).output;
             const v = try f.layout(p, h.v, p.heads, 0, true);
             defer f.release(v);
             return f.visionContext(p, h.q, h.k, v);

@@ -2521,7 +2521,8 @@ pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, con
     if (bf16) cfg.precision = .bf16_split_patch;
     var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
     defer weights.deinit();
-    if (bf16) return cfg.precision.publish(cb, try embedPatches(cb, a, &weights, cfg, patches, geometry, null));
+    if (bf16 and !frame.d.bf16_vision) return cfg.precision.publish(cb, try embedPatches(cb, a, &weights, cfg, patches, geometry, null));
+    if (bf16) return cfg.precision.publish(cb, try embedPatches(cb, a, &weights, cfg, patches, geometry, frame));
     return embedPatches(cb, a, &weights, cfg, patches, geometry, frame);
 }
 
@@ -2538,8 +2539,11 @@ fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *Weigh
     const bias = try weights.weight("v.patch_embd.bias");
     const embedded = if (comptime @TypeOf(frame) == @TypeOf(null))
         try cfg.precision.patch(cb, temporal, matrix, bias, count, 6 * area, cfg.vision_hidden)
-    else
-        frame.take(try frame.project(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden));
+    else if (cfg.precision == .bf16_split_patch and frame.d.bf16_vision) blk: {
+        const conv = try frame.patchConv3d(temporal, matrix, count, 3, 2, cfg.patch_size, cfg.vision_hidden);
+        defer frame.release(conv);
+        break :blk try cfg.precision.publish(cb, try cb.add(conv, bias));
+    } else frame.take(try frame.project(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden));
     defer cb.free(embedded);
     const offsets = try cfg.precision.publish(cb, try interpolatedPositionTensor(cb, a, weights, cfg, geometry));
     defer cb.free(offsets);

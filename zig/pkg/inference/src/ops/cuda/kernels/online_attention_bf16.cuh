@@ -12,10 +12,14 @@
 // gmem schedules retain their original tiles, lane mapping and epilogues.
 template<AntflyAttentionSchedule Schedule, unsigned Dim, bool PrefixKeys>
 struct AntflyAttentionTileTraits {
+    // Short unmasked Flash heads use the same four-lane row reduction.
+    // Pad only the on-chip MMA fragments, never the external HSD stride.
+    static constexpr bool short_flash = Schedule == AntflyAttentionSchedule::FlashBF16 && (Dim == 64 || Dim == 72);
+    static constexpr unsigned mma_dim = short_flash && Dim == 72 ? 128 : Dim;
     static constexpr bool output_in_rf = PrefixKeys;
     static constexpr unsigned query_tile = output_in_rf ? 64 : 16;
     static constexpr unsigned key_tile = output_in_rf ? 64
-        : Schedule == AntflyAttentionSchedule::FlashBF16 ? 64 : 128;
+        : Schedule == AntflyAttentionSchedule::FlashBF16 && Dim != 64 ? 64 : 128;
     static_assert(!output_in_rf || (Schedule == AntflyAttentionSchedule::EfficientBF16 && Dim == 64),
                   "RF prefix schedule requires BF16 HD64");
 };
@@ -25,13 +29,14 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
     const __nv_bfloat16* v, const long long* mask, unsigned batch,
     unsigned seq, unsigned source_seq, unsigned q_heads, unsigned kv_heads,
     unsigned local_radius, float* partial_output, float* partial_lse, unsigned split_count,
-    unsigned query_sequence = 0, float score_scale = 1.0f) {
+    unsigned query_sequence = 0, float score_scale = 1.0f,
+    float flash_log2_scale = 1.4426950408889634074f) {
     using namespace nvcuda;
     using Tile = AntflyAttentionTileTraits<Schedule, Dim, PrefixKeys>;
     static_assert(!PrefixKeys || !Split, "RF prefix attention has no split-output ABI");
     constexpr bool KeepOutputInRF = Tile::output_in_rf;
     constexpr unsigned QT = Tile::query_tile, KT = Tile::key_tile, MMA = 16, THREADS = 128, WARPS = 4;
-    constexpr unsigned dim = Dim;
+    constexpr unsigned dim = Tile::mma_dim;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const unsigned query_row_base = KeepOutputInRF ? warp * MMA : 0;
     // The unscaled efficient schedule uses its original single-argument
@@ -43,7 +48,8 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
     const unsigned b = Split ? blockIdx.z % batch : blockIdx.z;
     const unsigned split = Split ? blockIdx.z / batch : 0;
     if (blockDim.x != THREADS || b >= batch || qh >= q_heads || qt >= seq || source_seq == 0 || source_seq > seq ||
-        (!PrefixKeys && ((dim != 256 && dim != 512) || (kv_heads != 1 && kv_heads != 2)))) return;
+        (Tile::short_flash && (kv_heads != 1 || q_heads != 1)) ||
+        (!PrefixKeys && !Tile::short_flash && ((dim != 256 && dim != 512) || (kv_heads != 1 && kv_heads != 2)))) return;
     // Prefix keys do not imply invalid padded query rows. Keep independent
     // extents while reusing the same BSHD loads and Efficient K8 arithmetic.
     const unsigned query_limit = PrefixKeys ? query_sequence : source_seq;
@@ -67,7 +73,7 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
     for (unsigned i = tid; i < QT * dim; i += THREADS) {
         const unsigned row = i / dim, d = i % dim;
         const bool live = row < valid_rows && qt + row < query_limit && (!mask || mask[(size_t)b * seq + qt + row]);
-        qs[i] = live ? q[(((size_t)b * seq + qt + row) * q_heads + qh) * dim + d]
+        qs[i] = live && d < Dim ? q[(((size_t)b * seq + qt + row) * q_heads + qh) * Dim + d]
                      : __float2bfloat16_rn(0.0f);
     }
     if (tid < QT) running_max[tid] = -INFINITY;
@@ -110,7 +116,7 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
             for (unsigned i = tid; i < QT * dim; i += THREADS) {
                 const unsigned row = i / dim, d = i % dim;
                 const bool live = row < valid_rows && qt + row < query_limit && (!mask || mask[(size_t)b * seq + qt + row]);
-                qs[i] = live ? q[(((size_t)b * seq + qt + row) * q_heads + qh) * dim + d]
+                qs[i] = live && d < Dim ? q[(((size_t)b * seq + qt + row) * q_heads + qh) * Dim + d]
                              : __float2bfloat16_rn(0.0f);
             }
             __syncthreads();
@@ -151,7 +157,7 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
                 for (unsigned i = tid; i < MMA * dim; i += THREADS) {
                     const unsigned key = kt + sub + i / dim, d = i % dim;
                     const bool live = key < source_seq && (!mask || mask[(size_t)b * seq + key]);
-                    kvs[i] = live ? k[(((size_t)b * seq + key) * kv_heads + kvh) * dim + d]
+                    kvs[i] = live && d < Dim ? k[(((size_t)b * seq + key) * kv_heads + kvh) * Dim + d]
                                   : __float2bfloat16_rn(0.0f);
                 }
                 __syncthreads();
@@ -194,7 +200,7 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2));
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
             const float previous = running_max[row], next = fmaxf(previous, maximum);
-            const float scale = isfinite(previous) ? antfly_attention_rescale_bf16<Schedule>(previous, next) : 0.0f;
+            const float scale = isfinite(previous) ? antfly_attention_rescale_bf16<Schedule>(previous, next, flash_log2_scale) : 0.0f;
             const float previous_sum = Schedule == AntflyAttentionSchedule::FlashBF16 ? running_sum[tid] : 0.0f;
             float sum = 0.0f;
             float efficient_sums[4] = {};
@@ -202,7 +208,7 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
                 for (unsigned half = 0; half < 2; ++half) {
                     const unsigned col = n * 8 + c * 2 + half;
                     const float score = scores[row * KT + col];
-                    const float p = isfinite(score) ? antfly_attention_exponent_bf16<Schedule>(score, next) : 0.0f;
+                    const float p = isfinite(score) ? antfly_attention_exponent_bf16<Schedule>(score, next, flash_log2_scale) : 0.0f;
                     probs[row * KT + col] = antfly_attention_probability_bf16(p);
                     if (Schedule == AntflyAttentionSchedule::FlashBF16) {
                         // The original nonfirst-tile row reduction contracts
@@ -276,7 +282,7 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
                 for (unsigned i = tid; i < MMA * dim; i += THREADS) {
                     const unsigned key = kt + sub + i / dim, d = i % dim;
                     const bool live = key < source_seq && (!mask || mask[(size_t)b * seq + key]);
-                    kvs[i] = live ? v[(((size_t)b * seq + key) * kv_heads + kvh) * dim + d]
+                    kvs[i] = live && d < Dim ? v[(((size_t)b * seq + key) * kv_heads + kvh) * Dim + d]
                                   : __float2bfloat16_rn(0.0f);
                 }
                 __syncthreads();
@@ -370,11 +376,11 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
         for (unsigned half = 0; half < 2; ++half) {
             for (unsigned i = 0; i < 4; ++i) {
                 const unsigned row = query_row_base + (lane >> 2) + (i >= 2 ? 8 : 0), col = half * 8 + (lane % 4) * 2 + (i & 1);
-                if (row < valid_rows && ot * MMA + col < dim) {
+                if (row < valid_rows && ot * MMA + col < Dim) {
                     const float result = out_frag[f][half][i] * alpha[row];
                     if (Split)
                         partial_output[((((size_t)split * batch + b) * q_heads + qh) * seq + qt + row) * dim + ot * MMA + col] = result;
-                    else out[(((size_t)b * seq + qt + row) * q_heads + qh) * dim + ot * MMA + col] = __float2bfloat16_rn(result);
+                    else out[(((size_t)b * seq + qt + row) * q_heads + qh) * Dim + ot * MMA + col] = __float2bfloat16_rn(result);
                 }
             }
         }

@@ -300,7 +300,7 @@ const VisionLayer = struct {
     c: Model,
     prefix: []const u8,
     n: usize,
-    pos: CT,
+    pos: ?CT,
 
     fn weight(l: VisionLayer, comptime suffix: []const u8) !CT {
         var buf: [192]u8 = undefined;
@@ -329,7 +329,7 @@ const VisionLayer = struct {
         const prefix = if (merge) "" else "mlp.";
         const name = if (merge) "norm" else "norm2";
         const heads = l.c.vision_num_attention_heads;
-        const p = if (!merge) Frame.Attention{ .n = l.n, .heads = heads, .kv = heads, .dim = h / heads, .rotary = h / heads, .theta = 10000, .height = -1, .width = 0, .pos = l.pos } else undefined;
+        const p = if (!merge) Frame.Attention{ .n = l.n, .heads = heads, .kv = heads, .dim = h / heads, .rotary = h / heads, .theta = 10000, .height = -1, .width = 0, .pos = l.pos orelse return error.InvalidShape } else undefined;
         const V = graph.regions.Vision;
         var reg = std.EnumArray(V, CT).initUndefined();
         reg.set(.x, x);
@@ -519,10 +519,10 @@ const Job = struct {
     }
 
     const Image = struct { pos: CT, n: usize, inputs: []CT };
-    fn vision(j: Job, f: *Frame, image: Image, i: usize, x: CT, dy: ?CT) !CT {
+    fn vision(j: Job, f: *Frame, image: ?Image, i: usize, x: CT, dy: ?CT) !CT {
         const merge = i == j.c.vision_num_hidden_layers;
         var buf: [100]u8 = undefined;
-        const l = VisionLayer{ .f = f, .c = j.c, .adapters = j.adapters, .n = image.n, .pos = image.pos, .prefix = if (merge) try std.fmt.bufPrint(&buf, "{s}.merger", .{visualPrefix(j.c)}) else try std.fmt.bufPrint(&buf, "{s}.blocks.{d}", .{ visualPrefix(j.c), i }) };
+        const l = VisionLayer{ .f = f, .c = j.c, .adapters = j.adapters, .n = if (image) |img| img.n else kernels.count(x) / j.c.vision_hidden_size, .pos = if (image) |img| img.pos else null, .prefix = if (merge) try std.fmt.bufPrint(&buf, "{s}.merger", .{visualPrefix(j.c)}) else try std.fmt.bufPrint(&buf, "{s}.blocks.{d}", .{ visualPrefix(j.c), i }) };
         return if (merge) l.run(x, dy, true) else l.run(x, dy, false);
     }
     fn state(j: Job, file: []const u8, rows: []const Row, denominator: usize, capture: ?[]f32) !train.Metrics {
@@ -559,6 +559,19 @@ const Job = struct {
         var hidden = try tape.own(try cb.embeddingLookup(embedding, ids, n, h));
         const depth = c.vision_num_hidden_layers;
         const images = try a.alloc(Image, grids.len);
+        // Attention stays image-local. The merger is a single GEMM batch
+        // across the request. Splitting its rows changes BF16 accumulation.
+        const joint = j.d.bf16_vision and images.len > 1;
+        var patch_rows: usize = 0;
+        var visual_rows: usize = 0;
+        if (joint) {
+            for (geometry, layout.visual_spans) |geo, span| {
+                patch_rows = try std.math.add(usize, patch_rows, geo.patchCount());
+                visual_rows = try std.math.add(usize, visual_rows, span.token_count);
+            }
+        }
+        const merger_input = if (joint) try tape.alloc(patch_rows, c.vision_hidden_size) else null;
+        var patch_offset: usize = 0;
         for (images, ex.media.tensors, geometry, layout.visual_spans, 0..) |*image, img, geo, span, index| {
             const count = geo.patchCount();
             image.* = .{ .n = count, .pos = try positions(&tape, try projector.visionPositions(a, geo, c.vision_spatial_merge_size)), .inputs = try a.alloc(CT, depth + 1) };
@@ -583,12 +596,29 @@ const Job = struct {
                     }
                     borrowed = s.* != null;
                 };
+                if (i == depth and joint) {
+                    if (!try cb.copyRows2D(j.a, merger_input.?, patch_offset, x, 0, count, c.vision_hidden_size)) return error.UnsupportedResidentQwenVision;
+                    patch_offset += count;
+                    if (!borrowed) tape.release(x);
+                    break;
+                }
                 image.inputs[i] = x;
                 const out = try j.vision(&f, image.*, i, x, null);
                 if (!borrowed and (!backward or i < j.first)) tape.release(x);
                 x = try tape.own(f.take(out));
             }
-            if (!try cb.copyRows2D(j.a, hidden, span.token_offset, x, 0, span.token_count, h)) return error.UnsupportedResidentQwenVision;
+            if (!joint and !try cb.copyRows2D(j.a, hidden, span.token_offset, x, 0, span.token_count, h)) return error.UnsupportedResidentQwenVision;
+        }
+        if (merger_input) |input| {
+            var f = Frame{ .d = j.d };
+            defer f.deinit();
+            const merged = try j.vision(&f, null, depth, input, null);
+            var offset: usize = 0;
+            for (layout.visual_spans) |span| {
+                if (!try cb.copyRows2D(j.a, hidden, span.token_offset, merged, offset, span.token_count, h)) return error.UnsupportedResidentQwenVision;
+                offset += span.token_count;
+            }
+            if (!backward) tape.release(input);
         }
 
         const midloop = j.head.config.midloop;
@@ -687,9 +717,28 @@ const Job = struct {
             cb.free(tape.take(checkpoints[visit]));
             dy = try tape.own(f.take(dx));
         }
+        const merged_dx = if (merger_input) |input| blk: {
+            var f = Frame{ .d = j.d };
+            defer f.deinit();
+            const seed = try f.alloc(visual_rows, h);
+            var offset: usize = 0;
+            for (layout.visual_spans) |span| {
+                if (!try cb.copyRows2D(j.a, seed, offset, dy, span.token_offset, span.token_count, h)) return error.UnsupportedResidentQwenVision;
+                offset += span.token_count;
+            }
+            const dx = try j.vision(&f, null, depth, input, seed);
+            tape.release(input);
+            break :blk try tape.own(f.take(dx));
+        } else null;
+        patch_offset = 0;
         for (images, layout.visual_spans) |image, span| {
-            var g = try tape.own(try cb.sliceRows2D(j.a, dy, span.token_offset, span.token_count, h));
-            var i: usize = depth + 1;
+            if (joint and j.first == depth) break;
+            var g = if (merged_dx) |dx|
+                try tape.own(try cb.sliceRows2D(j.a, dx, patch_offset, image.n, c.vision_hidden_size))
+            else
+                try tape.own(try cb.sliceRows2D(j.a, dy, span.token_offset, span.token_count, h));
+            patch_offset += image.n;
+            var i: usize = if (joint) depth else depth + 1;
             while (i > j.first) {
                 i -= 1;
                 var f = Frame{ .d = j.d };
@@ -888,11 +937,19 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     if (head.config.joint) d.projection_math = if (bf16) .bf16 else .f32;
     d.decoder_autograd_order = bf16 and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER");
     d.bf16_decoder = bf16 and platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_DECODER");
+    d.bf16_vision = bf16 and platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_VISION");
     const online_backward = d.bf16_decoder or platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_BACKWARD");
     if (online_backward or platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_ATTENTION"))
         d.enableOnlineAttention(c.headDim(), online_backward);
-    d.vision_sdpa = bf16 and d.compute.glide.gb10_vision_attention and d.compute.glide.bf16_vision_hd64 and
-        c.vision_hidden_size / c.vision_num_attention_heads == 64;
+    if (d.bf16_vision) {
+        const dim = c.vision_hidden_size / c.vision_num_attention_heads;
+        if (dim != 64 and dim != 72) return error.UnsupportedVisionGeometry;
+        try cuda.prepareBf16SourceOperations(cb);
+        d.vision_sdpa = true;
+    } else {
+        d.vision_sdpa = bf16 and d.compute.glide.gb10_vision_attention and d.compute.glide.bf16_vision_hd64 and
+            c.vision_hidden_size / c.vision_num_attention_heads == 64;
+    }
     try d.compute.enableResidentTrainingMath();
     const adapters = try targets(tmp, c, cfg);
     const first = if (std.mem.indexOf(u8, adapters[0].name, ".merger.") != null) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
@@ -992,13 +1049,14 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .final_train = final_train,
         .final_eval = final_eval,
         .vision_eval = cfg.vision_eval,
-        .attention_kernel = if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
+        .attention_kernel = if (d.bf16_vision) "cuda_hsd_flash_bf16_f32_vjp" else if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
         .projection_math = d.projection_math,
         .vision_byte_welford = d.compute.glide.vision_byte_welford,
         .decoder_autograd_order = d.decoder_autograd_order,
         .online_bf16_attention = d.online_bf16_attention,
         .online_bf16_backward = d.online_bf16_backward,
         .bf16_decoder = d.bf16_decoder,
+        .bf16_vision = d.bf16_vision,
         .vision_cache_mib = cfg.vision_cache_mib,
         .vision_cache_peak_bytes = cache.peak_bytes,
         .vision_prefix_hits = cache.prefix_hits,
@@ -1519,6 +1577,48 @@ test "GLiDE CUDA vision FP32 projections retain small activations and cotangents
     }
 }
 
+test "GLiDE CUDA BF16 patch convolution keeps temporal planes distinct and publishes before bias" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .bf16;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    const rows = 80;
+    const depth = 3 * 2 * 16 * 16;
+    const width = 1024;
+    const input = try a.alloc(f32, rows * depth);
+    defer a.free(input);
+    const weight = try a.alloc(f32, width * depth);
+    defer a.free(weight);
+    @memset(input, 0);
+    @memset(weight, 0);
+    for (0..rows) |i| {
+        input[i * depth] = 1;
+        input[i * depth + 256] = 0x1p-8;
+        input[i * depth + depth - 1] = @floatFromInt(i);
+    }
+    weight[0] = 1;
+    weight[256] = 1;
+    weight[weight.len - 1] = -1;
+    const x = try upload(&f, input, rows, depth);
+    const w = try upload(&f, weight, width, depth);
+    const out = f.patchConv3d(x, w, rows, 3, 2, 16, width) catch |err| switch (err) {
+        error.CudnnUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const actual = try cb.toFloat32(out, a);
+    defer a.free(actual);
+    for (0..rows) |i| {
+        try std.testing.expectEqual(@as(f32, 1), actual[i * width]);
+        try std.testing.expectEqual(-@as(f32, @floatFromInt(i)), actual[(i + 1) * width - 1]);
+    }
+    try std.testing.expectError(error.InvalidShape, f.patchConv3d(x, w, rows, 3, 1, 16, width));
+}
+
 test "GLiDE CUDA BF16 vision forward agrees with attention replay for the adjoint" {
     const a = std.testing.allocator;
     var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
@@ -1539,6 +1639,20 @@ test "GLiDE CUDA BF16 vision forward agrees with attention replay for the adjoin
     const replay = try cb.toFloat32(try f.attend(p, try f.attention(p, q, k, v)), a);
     defer a.free(replay);
     try std.testing.expectEqualSlices(f32, replay, forward);
+    d.bf16_vision = true;
+    for ([_]usize{ 64, 72 }) |dim| {
+        var axial = p;
+        axial.dim = dim;
+        axial.rotary = dim;
+        const width = p.heads * dim;
+        for (&inputs, 0..) |*value, i| value.* = try f.reshape(try f.publish(try testData(&f, p.n * width, 17 + i)), p.n, width);
+        const direct = try cb.toFloat32(try f.visionForward(axial, inputs[0], inputs[1], inputs[2]), a);
+        defer a.free(direct);
+        const saved = try f.attention(axial, inputs[0], inputs[1], inputs[2]);
+        const restored = try cb.toFloat32(try f.attend(axial, saved), a);
+        defer a.free(restored);
+        try std.testing.expectEqualSlices(f32, direct, restored);
+    }
 }
 
 test "GLiDE CUDA vision BF16 affine LayerNorm matches publisher rounding in both directions" {

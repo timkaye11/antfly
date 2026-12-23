@@ -705,9 +705,10 @@ tape. The 27B path uses FP32 attention reductions.
 This opt-in mode requires a dense BF16 checkpoint and
 `vision_eval=training`. A separate merge and reload check measures
 deployment drift with the serving decoder. Keep the native FP32
-default for existing jobs. **The experimental path fails the 5%
-publisher gradient limit.** Check the full trajectory before using
-any adapter trained in this mode.
+default for existing jobs. **BF16 alone fails the 5% publisher
+gradient limit.** See [encoder precision](#bf16-vision-encoder-precision)
+for the combined encoder and decoder controls. Check the full
+trajectory before using an adapter trained in this mode.
 
 The [GB10 baseline](cuda-gb10-decider-native-vision-bf16.json) used
 rank 2, alpha 4 and the last visual block's `mlp.linear_fc2`. The
@@ -1009,7 +1010,7 @@ fused gated RMS kernels took 13–20 µs versus 31–60 µs previously. Wide
 RMS took 17–34 µs versus 6–11 µs, and depthwise normalization took
 42–56 µs versus 25–32 µs. These are isolated CUDA event timings.
 
-**Changing only the vision input still produces substantial drift.**
+**With only the decoder switch enabled, image embeddings still drift.**
 At the initial weights we compared the native image embeddings with
 the publisher vision encoder. Every non-image position matched. We then
 ran the same publisher decoder twice, once with each set of embeddings.
@@ -1043,6 +1044,83 @@ and AdamW weights within 1.12e-8. The two Flash BF16 controls and the
 FP32 control reproduced all 37 saved tensor files and every step loss.
 Merge and reload preserved all six held-out decisions across the three
 adapters, with maximum absolute probability drift below 3.22e-5.
+
+#### BF16 vision encoder precision
+
+Set both `ANTFLY_CUDA_TRAINING_BF16_VISION=1` and
+`ANTFLY_CUDA_TRAINING_BF16_DECODER=1` on a native
+`vision_precision=bf16` job. This selects the [shared CUDA
+programs](CUDA.md#native-vision-gradient-checks-on-gb10) for both
+towers. The encoder switch requires cuDNN and keeps the vision
+attention backward pass in FP32. Neither switch changes serving.
+
+The [GB10 measurements](cuda-gb10-decider-vision-encoder-bf16.json)
+compare the initial vision states on RVL-CDIP development pages
+6 and 7 and the first OCR fixture. We checked each block on identical
+inputs and also propagated native and publisher activations independently
+from the images. The latter check includes patch projection, position
+interpolation, the full encoder and the merger.
+
+**All 102 block outputs matched exactly in both comparisons.**
+The patch vectors, position embeddings and merged image embeddings
+also matched element for element. The table shows relative L2 error
+in the image embeddings at the initial weights.
+
+| Request | Decoder switch only | Both switches | Exact blocks |
+| --- | ---: | ---: | ---: |
+| Flash, two pages | 12.54% | 0% | 24/24 |
+| Flash, OCR | 3.09% | 0% | 24/24 |
+| 27B, two pages | 3.39% | 0% | 27/27 |
+| 27B, OCR | 5.48% | 0% | 27/27 |
+
+Two controls explain why the projection shape and workspace matter.
+In the Flash publisher, projecting each page separately changed 136,638
+BF16 values in the last merger projection. On identical OCR inputs,
+changing cuBLASLt workspace from 1 MiB to 32 MiB changed 120,093 values
+in that projection on Flash and 194,435 in the first MLP output on 27B.
+The native path joins the merger inputs in request order and applies
+the smaller workspace limit only to biased training projections.
+
+The shared attention tiles prioritize numerical agreement. At 320
+patches and 16 heads the isolated kernels took 101 µs at width 64 and
+144 µs at width 72. PyTorch Flash SDPA took 10 µs and 14 µs on the
+same packed inputs. These timings exclude layout conversions.
+
+**All 14 native updates passed the 5% gradient check** for rank-2 LoRA
+on the final vision block's MLP output. Each comparison uses the
+publisher at that step's native pre-update weights. The first error
+column shows the previous worst error with just the decoder switch.
+The next two columns give maxima with both switches enabled. Peak GiB
+measures native allocations during training.
+
+| Request | Decoder only | Dense | Worst LoRA factor | Peak GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Flash OCR | 58.37% | 2.38% | 4.73% | 11.19 |
+| Flash split request, 40% teacher | 18.94% | 1.39% | 1.40% | 9.12 |
+| 27B OCR | 165.01% | 3.78% | 3.41% | 53.33 |
+
+At step three on 27B, LoRA A cosine similarity rose from −0.865 to
+0.99966. Text-only updates 2 and 5 on both OCR runs retained zero
+vision gradients. CPU replay of all updates reproduced the factor
+gradients and AdamW weights within 7.46e-9. After merging and reloading
+each adapter, all six held-out decisions were unchanged and the largest
+absolute change in probability was 4.94e-5 or less.
+
+Four additional Flash updates on the two-page request exercised the
+merger backward pass. The maximum gradient errors were 1.42% for
+`merger.linear_fc2` alone and 1.60% for `merger.linear_fc1` together
+with the final block's `mlp.linear_fc2`. Enabling the 128 MiB vision
+cache yielded six prefix hits in each run and reproduced the uncached
+losses and all ten saved tensor files byte for byte.
+
+With the vision switch off, the two Flash decoder-only controls
+reproduced every saved tensor and step loss. The FP32 control also
+reproduced its original results with both switches requested.
+
+Keep this combination opt-in. Flash LoRA A at step three was close to
+the limit. The gate measures gradients, and some step losses still
+differed by up to 2.36e-5. Other target modules, training all layers,
+other image shapes and other GPUs need separate qualification.
 
 #### Publisher BF16 vision training
 
@@ -1898,14 +1976,16 @@ For the original BF16 control on the native FP32 job, rerun the last command wit
 `--precision matched` option checks the older FP16 decoder control.
 Both controls exceed the 5% limit on this fixture.
 
-To evaluate the experimental **native** BF16 path, use a fresh job.
+To evaluate the experimental **native** BF16 encoder and decoder, use a
+fresh job. Omit both precision switches for the original BF16 control.
 The publisher comparison reports every step before exiting nonzero
 if any tensor exceeds the limit. Structural errors abort immediately.
 
 ```sh
 python3 "$S/qualify_decider.py" prepare "$FLASH" "$R/native-bf16" lora --images --vision --epochs 2 --vision-precision bf16
 job="$R/native-bf16/job.json"
-ANTFLY_TRAIN_WINDOW=1 "$TRAIN" "$job"
+ANTFLY_CUDA_TRAINING_BF16_VISION=1 ANTFLY_CUDA_TRAINING_BF16_DECODER=1 \
+  ANTFLY_TRAIN_WINDOW=1 "$TRAIN" "$job"
 python3 "$S/check_vision_training.py" updates "$job"
 python3 "$S/qualify_decider.py" reload "$job" --trainer "$TRAIN" --merge "$MERGE"
 PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job" --precision publisher --trajectory

@@ -335,6 +335,22 @@ extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d256_m
     antfly_attention_block_bf16<AntflyAttentionSchedule::EfficientBF16, 256>(
         out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, lse, 1, 0, 0.0625f);
 }
+extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d64_m16n128(
+    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
+    const __nv_bfloat16* v, unsigned rows) {
+    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::FlashBF16, 64, false>;
+    static_assert(Tile::query_tile == 16 && Tile::key_tile == 128 && Tile::mma_dim == 64);
+    antfly_attention_block_bf16<AntflyAttentionSchedule::FlashBF16, 64>(
+        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 1.0f, 0.18033688f);
+}
+extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d72_m16n64(
+    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
+    const __nv_bfloat16* v, unsigned rows) {
+    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::FlashBF16, 72, false>;
+    static_assert(Tile::query_tile == 16 && Tile::key_tile == 64 && Tile::mma_dim == 128);
+    antfly_attention_block_bf16<AntflyAttentionSchedule::FlashBF16, 72>(
+        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 1.0f, 0.17002325f);
+}
 // tile-codegen:end attention.hsd_bf16 family
 
 // tile-codegen:begin attention.hsd_bf16_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -353,6 +369,23 @@ extern "C" __global__ void antfly_sdpa_hsd_bf16_d256_score_vjp(
     }
 }
 // tile-codegen:end attention.hsd_bf16_vjp family
+
+// tile-codegen:begin normalization.affine_vec4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#define ANTFLY_WELFORD_MOMENTS_ONLY
+#include "../kernels/training_welford_layer_norm.cuh"
+#undef ANTFLY_WELFORD_MOMENTS_ONLY
+extern "C" __global__ void antfly_affine_layer_norm_bf16_vec4_block128(
+    float* out, const float* x, const float* gamma, const float* beta,
+    unsigned width, float eps) {
+    __shared__ float scratch[8];
+    const unsigned start = blockIdx.x * width;
+    const float2 stats = antfly_training_norm::moments<true>(x + start, width, eps, scratch);
+    for (unsigned col = threadIdx.x; col < width; col += 128) {
+        const float normalized = (x[start + col] - stats.x) * stats.y;
+        out[start + col] = bf16(__fmaf_rn(normalized, gamma[col], beta[col]));
+    }
+}
+// tile-codegen:end normalization.affine_vec4 family
 
 // tile-codegen:begin normalization.vec4_warp_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
 struct AntflyRowMoments {
@@ -564,6 +597,8 @@ extern "C" __global__ void antfly_delta_f32_d128_t64_update(
 // tile-codegen:end recurrence.delta_chunk family
 
 // tile-codegen:begin reduce.rotary.grouped_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+static __constant__ float antfly_axial_a[] = { 1e0f, 5.6234133e-1f, 3.1622776e-1f, 1.7782794e-1f, 1e-1f, 5.623413e-2f, 3.162278e-2f, 1.7782794e-2f, 1e-2f, 5.6234132e-3f, 3.1622779e-3f, 1.7782794e-3f, 1e-3f, 5.623413e-4f, 3.162278e-4f, 1.7782794e-4f, };
+static __constant__ float antfly_axial_b[] = { 1e0f, 5.994842e-1f, 3.5938138e-1f, 2.1544345e-1f, 1.2915497e-1f, 7.742636e-2f, 4.6415884e-2f, 2.7825594e-2f, 1.6681006e-2f, 1e-2f, 5.9948415e-3f, 3.5938139e-3f, 2.1544343e-3f, 1.2915498e-3f, 7.742636e-4f, 4.6415895e-4f, 2.7825593e-4f, 1.668101e-4f, };
 static __device__ float antfly_grouped_phase(
     const unsigned* positions, unsigned token_count, unsigned chunk, unsigned d,
     unsigned head_dim, float theta, unsigned section_height, unsigned section_width) {
@@ -588,7 +623,7 @@ static __device__ float antfly_grouped_phase(
 extern "C" __global__ void antfly_rotary_grouped_heads_bf16(
     const float* x, float* y, const unsigned* positions,
     unsigned n, unsigned heads, unsigned repeat, unsigned dim, unsigned rotary,
-    float theta, unsigned height, unsigned width, unsigned inverse) {
+    float theta, int height, unsigned width, unsigned inverse) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * heads * dim) return;
     const unsigned d = i % dim, h = (i / dim) % heads, t = i / (dim * heads);
@@ -602,9 +637,19 @@ extern "C" __global__ void antfly_rotary_grouped_heads_bf16(
         if (d < rotary) v += x[k + shift];
     }
     if (d < rotary) {
-        const float a = antfly_grouped_phase(positions, n, t, d, rotary, theta, height, width);
         const float partner = (shift > 0) != (inverse != 0) ? -v : v;
-        u = bf16(bf16(u) * bf16(cosf(a))) + bf16(bf16(partner) * bf16(sinf(a)));
+        if (height < 0) {
+            // Axial rotation keeps both products in F32. Reproduce the
+            // host frequency table's F32 power and separate reciprocal.
+            const unsigned axis_width = rotary / 4, pair = d % half_dim;
+            const unsigned freq = pair % axis_width;
+            const float frequency = rotary == 64 ? antfly_axial_a[freq] : antfly_axial_b[freq];
+            const float a = positions[(pair / axis_width) * n + t] * frequency;
+            u = u * cosf(a) + partner * sinf(a);
+        } else {
+            const float a = antfly_grouped_phase(positions, n, t, d, rotary, theta, height, width);
+            u = bf16(bf16(u) * bf16(cosf(a))) + bf16(bf16(partner) * bf16(sinf(a)));
+        }
     }
     if (inverse) y[i] = bf16(u);
     else for (unsigned j = 0; j < repeat; ++j) y[first + j * n * dim] = bf16(u);

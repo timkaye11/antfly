@@ -299,6 +299,7 @@ pub const regions = r.regions(&.{
     r.cudaSourceFamily("pool.spatial.gemm.f32_bf16", @embedFile("native/cuda/spatial_pool_gemm.cu")),
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "attention.hsd_bf16", @import("native/attention_programs.zig").cuda_hsd_bf16),
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "attention.hsd_bf16_vjp", @import("native/attention_programs.zig").cuda_hsd_bf16_vjp),
+    r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "normalization.affine_vec4", @import("native/cuda_rms_norm.zig").affine_training),
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "normalization.vec4_warp_vjp", @import("native/cuda_rms_norm.zig").training),
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "recurrence.delta_chunk", @import("native/cuda_gated_delta_step.zig").chunk),
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "reduce.rotary.grouped_bf16", @import("native/cuda_reduce_rope.zig").grouped_training),

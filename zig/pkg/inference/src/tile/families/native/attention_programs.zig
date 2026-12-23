@@ -127,6 +127,29 @@ pub const cuda_vision_online = struct {
 pub const cuda_hsd_bf16 = struct {
     const plan = @import("../../cuda_standalone.zig").Bf16HeadMajorAttention;
     const fmt = @import("std").fmt.comptimePrint;
+    // Flash scales both operands of the exponent separately. Round the
+    // combined log2(e)/sqrt(d) once, after computing it at compile time.
+    fn flash(comptime spec: plan.Flash) []const u8 {
+        return program.render(
+            \\extern "C" __global__ __launch_bounds__({{threads}}, 4) void {{entry}}(
+            \\    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
+            \\    const __nv_bfloat16* v, unsigned rows) {
+            \\    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::FlashBF16, {{dim}}, false>;
+            \\    static_assert(Tile::query_tile == {{m}} && Tile::key_tile == {{n}} && Tile::mma_dim == {{padded}});
+            \\    antfly_attention_block_bf16<AntflyAttentionSchedule::FlashBF16, {{dim}}>(
+            \\        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 1.0f, {{scale}});
+            \\}
+            \\
+        , .{
+            .entry = spec.entry,
+            .threads = fmt("{d}", .{plan.threads}),
+            .dim = fmt("{d}", .{spec.width}),
+            .padded = fmt("{d}", .{spec.mma_width}),
+            .m = fmt("{d}", .{plan.query_tile}),
+            .n = fmt("{d}", .{spec.keys}),
+            .scale = fmt("{d}f", .{@as(f32, @floatCast(@import("std").math.log2e / @sqrt(@as(f64, @floatFromInt(spec.width)))))}),
+        });
+    }
     pub const source_0 = program.render(
         \\#include "../kernels/online_attention_bf16.cuh"
         \\extern "C" __global__ __launch_bounds__({{threads}}, 4) void {{entry}}(
@@ -145,7 +168,7 @@ pub const cuda_hsd_bf16 = struct {
         .m = fmt("{d}", .{plan.query_tile}),
         .n = fmt("{d}", .{plan.key_tile}),
         .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.dim))}),
-    });
+    }) ++ flash(plan.flash64) ++ flash(plan.flash72);
 };
 
 /// One CTA per expanded head and query row. The correction uses the published

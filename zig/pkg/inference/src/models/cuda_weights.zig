@@ -928,7 +928,8 @@ pub fn prepareWithOptions(
     cuda_compute.glide.vision_cudnn_default = !model_manifest.decider_joint;
     // The layer comparisons improve in isolation but can amplify gradient
     // errors across a full decoder. Keep the control scoped to BF16 LoRA.
-    cuda_compute.glide.vision_byte_welford = bf16_training and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_VISION_BYTE_WELFORD");
+    cuda_compute.glide.vision_byte_welford = bf16_training and (platform.env.getenvBool("ANTFLY_DECIDER_CUDA_VISION_BYTE_WELFORD") or
+        platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_VISION"));
     if (gb10_glide_decoder and cuda_compute.runtime_policy.temp_cache_mb == null and !glide_nf4) {
         cuda_compute.glide.gb10_long_temp_cache = true;
         cuda_compute.runtime_policy.temp_cache_mb = 4096;

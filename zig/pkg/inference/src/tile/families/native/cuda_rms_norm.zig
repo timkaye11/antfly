@@ -224,3 +224,24 @@ pub const training = struct {
         .silu = f.operand("x").siluOf().renderNative(.{ .exp = "expf" }, .{ .x = "v" }, null),
     });
 };
+
+/// Use the shared 128-lane Welford tree with the BF16 count grouping.
+pub const affine_training = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\#define ANTFLY_WELFORD_MOMENTS_ONLY
+        \\#include "../kernels/training_welford_layer_norm.cuh"
+        \\#undef ANTFLY_WELFORD_MOMENTS_ONLY
+        \\extern "C" __global__ void {{entry}}(
+        \\    float* out, const float* x, const float* gamma, const float* beta,
+        \\    unsigned width, float eps) {
+        \\    __shared__ float scratch[8];
+        \\    const unsigned start = blockIdx.x * width;
+        \\    const float2 stats = antfly_training_norm::moments<true>(x + start, width, eps, scratch);
+        \\    for (unsigned col = threadIdx.x; col < width; col += 128) {
+        \\        const float normalized = (x[start + col] - stats.x) * stats.y;
+        \\        out[start + col] = bf16(__fmaf_rn(normalized, gamma[col], beta[col]));
+        \\    }
+        \\}
+        \\
+    , .{ .entry = @import("../../cuda_standalone.zig").bidirectional_delta_training_entries.affine_vec4 });
+};

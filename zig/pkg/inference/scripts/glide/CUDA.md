@@ -1109,6 +1109,33 @@ four recurrent projections against PyTorch autograd. The CUDA suite tests
 the native input gradients on cancelling branches at BF16 and FP32
 rounding boundaries.
 
+For BF16 vision LoRA, `ANTFLY_CUDA_TRAINING_BF16_VISION=1` selects
+the encoder precision schedule. Set `ANTFLY_CUDA_TRAINING_BF16_DECODER=1`
+separately to use the decoder schedule in the same job. The report
+records `bf16_vision`, `bf16_decoder`, `vision_byte_welford` and
+`attention_kernel`. FP32 jobs ignore both switches.
+
+* The patch stem uses byte normalization and the cached cuDNN NCTHW
+  convolution plan. Each input patch spans the complete temporal and
+  spatial filter. BF16 publication precedes the channel bias and the
+  interpolated position embedding. This mode requires a deterministic
+  cuDNN implicit precomputed GEMM plan within the 64 MiB workspace limit.
+* Affine LayerNorm uses the shared 128-thread Welford tree with explicit
+  F32 contractions. Biased projections use the BF16 cuBLASLt epilogue
+  with 1 MiB of visible workspace. The merger projects all images in a
+  request together. Backward gathers their gradients in the same order
+  and returns each patch gradient to its own encoder.
+* Zig generates axial inverse frequencies with separate F32 exponent,
+  power and reciprocal rounding. The shared grouped rotary program
+  keeps the axial products in F32. Attention runs independently per
+  image. The head-major Flash schedule traverses 128 keys at width 64
+  and 64 keys at width 72. Padding the latter to 128 channels is local
+  to the MMA tile. The training tape retains the dense F32 attention
+  adjoint for trainable vision blocks.
+
+See the [encoder qualification](DECIDER.md#bf16-vision-encoder-precision)
+for the tested checkpoints and limits.
+
 For noncausal full attention, the shared online BF16 tile lives in
 `src/ops/cuda/kernels/online_attention_bf16.cuh`. The training specialization
 in `src/tile/families/native/attention_programs.zig` takes contiguous

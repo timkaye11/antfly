@@ -894,7 +894,10 @@
     "exports": [
       "antfly_rotary_grouped_heads_bf16",
       "antfly_sdpa_hsd_bf16_d256_m16n128",
+      "antfly_sdpa_hsd_bf16_d64_m16n128",
+      "antfly_sdpa_hsd_bf16_d72_m16n64",
       "antfly_sdpa_hsd_bf16_d256_score_vjp",
+      "antfly_affine_layer_norm_bf16_vec4_block128",
       "antfly_rms_bf16_vec4_warp_vjp",
       "antfly_causal_depthwise4_l2_d128_bf16_vec4_warp_vjp",
       "row_norm_f32_vjp",

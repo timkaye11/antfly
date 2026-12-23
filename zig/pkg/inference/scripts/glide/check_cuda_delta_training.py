@@ -476,6 +476,62 @@ def online_vjp(launch, q, k, v, output, lse, seed):
     return ds @ k, ds.mT @ q, prob.mT @ seed
 
 
+def qualify_bf16_encoder(launch):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    for dim, keys, padded in ((64, 128, 64), (72, 64, 128)):
+        width = dim * 16
+        x = torch.randn(1024, width, device="cuda").bfloat16()
+        w, b = torch.randn(2, width, device="cuda").bfloat16()
+        expected = F.layer_norm(x, (width,), w, b, 1e-6)
+        actual = torch.empty_like(x, dtype=torch.float32)
+        launch(
+            "antfly_affine_layer_norm_bf16_vec4_block128", len(x), 128,
+            actual, x.float(), w.float(), b.float(), width, 1e-6,
+        )
+        torch.testing.assert_close(actual, expected.float(), atol=0, rtol=0)
+
+        heads, n = 16, 320
+        pos = torch.arange(n, device="cuda", dtype=torch.int32)
+        positions = torch.stack((pos // 16, pos % 16))
+        inv = (10000.0 ** (torch.arange(dim // 4).float() / (dim // 4))).reciprocal()
+        angle = (positions.T.float()[:, :, None] * inv.cuda()).reshape(n, 1, -1)
+        x = x[:n].view(n, heads, dim).float().requires_grad_()
+        left, right = x.chunk(2, -1)
+        cos, sin = angle.cos(), angle.sin()
+        rotated = torch.cat((left * cos - right * sin, right * cos + left * sin), -1)
+        expected = rotated.transpose(0, 1).bfloat16()
+        seed = torch.randn_like(expected).contiguous()
+        (ref,) = torch.autograd.grad(expected, x, seed)
+        for inverse, src, want in ((0, x, expected), (1, seed, ref.bfloat16())):
+            actual = torch.empty(want.shape, device="cuda")
+            launch(
+                "antfly_rotary_grouped_heads_bf16", (src.numel() + 255) // 256, 256,
+                src.float(), actual, positions, n, heads, 1, dim, dim, 10000.0, -1, 0, inverse,
+            )
+            torch.testing.assert_close(actual, want.float(), atol=0, rtol=0)
+
+        # Include short, exact and partial tiles and exercise more than two
+        # rescalings. The packed width stays 72 despite the padded MMA.
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            for n in (1, 17, keys, keys + 1, 320, 384):
+                q, k, v = torch.randn(
+                    3, 1, heads, n, dim, dtype=torch.bfloat16, device="cuda"
+                )
+                expected = F.scaled_dot_product_attention(q, k, v)
+                storage = torch.full((q.numel() + 32,), 71.0, device=q.device, dtype=q.dtype)
+                actual = storage[16:-16].view_as(q)
+                launch(
+                    f"antfly_sdpa_hsd_bf16_d{dim}_m16n{keys}", 1, 128,
+                    actual, q, k, v, n, grid_y=(n + 15) // 16, grid_z=heads,
+                    shared=64 * padded + 16 * (keys * 6 + 24),
+                )
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                if not (storage[:16].eq(71).all() and storage[-16:].eq(71).all()):
+                    raise AssertionError("Flash attention output guard changed")
+        print(f"BF16 encoder D{dim} normalization, rotary and attention passed")
+
+
 def qualify_online_attention(launch):
     # Retain the explicit mask. Omitting it selects a different probability
     # schedule even when every key is valid.
@@ -752,6 +808,7 @@ def main():
         qualify_chunk_prefix(launch)
         qualify_chunk_scan(launch)
         qualify_bf16_rotary(launch)
+        qualify_bf16_encoder(launch)
     finally:
         check(driver.cuModuleUnload(module))
 

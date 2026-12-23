@@ -408,6 +408,20 @@ pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode
 /// Contiguous [head, row, channel] operands. Each expanded head is
 /// an independent sequence in the shared online BF16 attention program.
 pub const Bf16HeadMajorAttention = struct {
+    pub const Flash = struct {
+        entry: [:0]const u8,
+        width: u32,
+        mma_width: u32,
+        keys: u32,
+
+        pub fn sharedBytes(self: Flash) u32 {
+            // BF16 Q/K staging, F32 scores, BF16 probabilities and six
+            // row scalars (maximum, four partial sums, rescale).
+            return (query_tile + 16) * self.mma_width * 2 + query_tile * (self.keys * 6 + 6 * 4);
+        }
+    };
+    pub const flash64 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d64_m16n128", .width = 64, .mma_width = 64, .keys = 128 };
+    pub const flash72 = Flash{ .entry = "antfly_sdpa_hsd_bf16_d72_m16n64", .width = 72, .mma_width = 128, .keys = 64 };
     pub const entry = "antfly_sdpa_hsd_bf16_d256_m16n128";
     pub const score_vjp = "antfly_sdpa_hsd_bf16_d256_score_vjp";
     pub const dim = 256;
@@ -438,6 +452,7 @@ pub const DeltaChunk = struct {
 };
 
 pub const GroupedRotary = struct {
+    pub const axial_theta = 10000;
     pub const entry = "antfly_rotary_grouped_heads_bf16";
     pub const threads = 256;
 };
@@ -445,7 +460,10 @@ pub const GroupedRotary = struct {
 pub const bidirectional_delta_training_entries = .{
     .rotary_grouped_bf16 = GroupedRotary.entry,
     .sdpa_hsd_bf16 = Bf16HeadMajorAttention.entry,
+    .sdpa_hsd_bf16_d64 = Bf16HeadMajorAttention.flash64.entry,
+    .sdpa_hsd_bf16_d72 = Bf16HeadMajorAttention.flash72.entry,
     .sdpa_hsd_bf16_score_vjp = Bf16HeadMajorAttention.score_vjp,
+    .affine_vec4 = "antfly_affine_layer_norm_bf16_vec4_block128",
     .rms_vec4 = VectorRowNorm.rms,
     .depthwise_l2_vec4 = VectorRowNorm.depthwise,
     .row_norm_f32_vjp = "row_norm_f32_vjp",

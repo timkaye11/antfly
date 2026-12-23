@@ -21522,6 +21522,12 @@ pub fn sourceLinearSharedInput(
 }
 
 fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation, "linear")) !CT {
+    return sourceLinearWithBiasWorkspace(self, request, self.embedding_gemma2.policy.source_bias_workspace);
+}
+
+/// The visible cuBLASLt workspace can change the BF16 reduction order.
+/// Scope that choice to this operation without changing the session policy.
+pub fn sourceLinearWithBiasWorkspace(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation, "linear"), policy: embedding_gemma2_policy_mod.SourceBiasWorkspace) !CT {
     const geometry = try SourceLinearGeometry.resolve(request.rows, request.source_rows, request.width, request.columns);
     const rows = geometry.rows;
     const whole = [_]usize{rows.physical};
@@ -21579,7 +21585,7 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
         try SourceLinearTemporary.acquireDeclared(self, layout.bytes, reuse_bytes, capture);
     defer temporary.deinit(self);
     const workspace = temporary.span(layout.workspace);
-    const bias_workspace = if (bias_epilogue) try sourceBiasWorkspaceView(self.embedding_gemma2.policy.source_bias_workspace, workspace) else workspace;
+    const bias_workspace = if (bias_epilogue) try sourceBiasWorkspaceView(policy, workspace) else workspace;
     const packed_input = temporary.span(layout.input);
     const weight_buffer = if (weight.dtype == .bf16) weight.buffer else value: {
         const packed_span = temporary.span(layout.weight);
